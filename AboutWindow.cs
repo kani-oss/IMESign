@@ -1,12 +1,19 @@
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Navigation;
 
 namespace IMESign;
 
 /// <summary>確定している製品情報とVersion 1.0の対応範囲を表示する専用画面。</summary>
 internal sealed class AboutWindow : Window
 {
+    /// <summary>About画面から案内するプロジェクトの確定済み公開先。</summary>
+    private const string RepositoryUrl = "https://github.com/kani-oss/IMESign";
+
     /// <summary>アセンブリのバージョン情報を読み、説明文と閉じる操作を配置する。</summary>
     public AboutWindow()
     {
@@ -55,7 +62,15 @@ internal sealed class AboutWindow : Window
         content.Children.Add(Section("アプリケーション対応と制約",
             "動作しない、または動作がおかしいアプリケーションがある可能性があります。Microsoft Office製品は実機未検証です."));
         content.Children.Add(Section("開発技術", "C# / .NET 10 / WPF / Windows Forms"));
-        content.Children.Add(Section("ライセンス・公開先", "MIT License / Copyright (c) 2026 kani-oss\nソースコード・同梱PNG・アプリアイコンに適用\nGitHub公開先：未設定"));
+        var repositoryLink = new Hyperlink(new Run(RepositoryUrl))
+        {
+            NavigateUri = new Uri(RepositoryUrl, UriKind.Absolute)
+        };
+        repositoryLink.RequestNavigate += OpenRepository;
+        var licenseDetails = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        licenseDetails.Inlines.Add(new Run("MIT License / Copyright (c) 2026 kani-oss\nソースコード・同梱PNG・アプリアイコンに適用\nGitHub公開先："));
+        licenseDetails.Inlines.Add(repositoryLink);
+        content.Children.Add(Section("ライセンス・公開先", licenseDetails));
 
         var close = new System.Windows.Controls.Button
         {
@@ -81,6 +96,16 @@ internal sealed class AboutWindow : Window
     /// <returns>About画面へ追加できる縦並びのUI要素。</returns>
     private static StackPanel Section(string title, string body)
     {
+        var description = new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap };
+        return Section(title, description);
+    }
+
+    /// <summary>小見出しと既存のリッチテキスト要素を一つの説明ブロックにまとめる。</summary>
+    /// <param name="title">ブロックの見出し。</param>
+    /// <param name="body">折り返しやリンクを含めて表示する本文。</param>
+    /// <returns>About画面へ追加できる縦並びのUI要素。</returns>
+    private static StackPanel Section(string title, TextBlock body)
+    {
         var group = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
         group.Children.Add(new TextBlock
         {
@@ -88,7 +113,26 @@ internal sealed class AboutWindow : Window
             FontWeight = FontWeights.SemiBold,
             Foreground = System.Windows.SystemColors.ControlTextBrush
         });
-        group.Children.Add(new TextBlock { Text = body, TextWrapping = TextWrapping.Wrap });
+        group.Children.Add(body);
         return group;
+    }
+
+    /// <summary>リンク操作を既定ブラウザーへ渡し、関連付け失敗をAbout画面内で通知する。</summary>
+    /// <param name="sender">RequestNavigateイベントを発生させたリンク。</param>
+    /// <param name="eventArgs">開く対象URIとWPFナビゲーション状態。</param>
+    private static void OpenRepository(object? sender, RequestNavigateEventArgs eventArgs)
+    {
+        // WPF内のページ遷移として処理させず、OSのURL関連付けを使って既定ブラウザーを開く。
+        eventArgs.Handled = true;
+        try
+        {
+            Process.Start(new ProcessStartInfo(eventArgs.Uri.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (Exception exception) when (exception is Win32Exception or InvalidOperationException)
+        {
+            // ブラウザーの関連付けがない環境でも、About画面の操作だけを失敗させる。
+            System.Windows.MessageBox.Show("既定のブラウザーで公開先を開けませんでした。\n" + RepositoryUrl,
+                "IMESign について", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
     }
 }

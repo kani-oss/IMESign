@@ -1,5 +1,7 @@
 # IMESign
 
+GitHubリポジトリ：[kani-oss/IMESign](https://github.com/kani-oss/IMESign)
+
 Windowsの文字入力で、Microsoft IMEが日本語入力（ON）か英数入力（OFF）かを画像で短時間表示する常駐アプリです。入力欄へのフォーカス、入力中のIME切替、IME状態を取得できるアプリへの切替を表示契機にできます。
 
 ## 開発目的
@@ -25,11 +27,22 @@ IMEの状態表示が見えにくい場面で、入力中の状態を画面上�
 
 ## 入手とインストール
 
-GitHubリリースで配布バイナリが公開された場合は、Windows x64向けの発行物をダウンロードして任意のフォルダーへ展開し、`IMESign.exe`を起動してください。リリース公開前は、下記の手順でソースから発行できます。設定はユーザー単位のAppData配下に保存されます。
+Windows x64向けの配布ZIPを任意のフォルダーへ展開し、`IMESign.exe`を起動してください。ソースから発行する場合は、下記の手順を使います。設定はユーザー単位のAppData配下に保存されます。
 
 ## 起動・終了
 
 IMESignは起動後タスクトレイに常駐し、メインウィンドウは表示しません。タスクトレイアイコンを右クリックし、「終了」を選ぶと終了します。
+
+## アンインストール
+
+1. 自動起動を有効にしている場合は、設定画面で「Windows起動時に実行」をオフにして保存します。
+2. タスクトレイメニューからIMESignを終了します。
+3. 展開した`IMESign.exe`を含むフォルダーを削除します。
+4. 設定も削除する場合は、エクスプローラーのアドレス欄に`%APPDATA%\IMESign`を入力して、そのフォルダーを削除します。
+
+## SmartScreen
+
+配布EXEはコード署名されていないため、Windows SmartScreenが警告を表示することがあります。実行する場合は、[このリポジトリ](https://github.com/kani-oss/IMESign)から入手したファイルであることと、GitHub Releaseに記載されたSHA-256が一致することを確認してください。入手元やハッシュを確認できない場合は実行しないでください。
 
 ## 設定
 
@@ -65,7 +78,7 @@ dotnet publish .\IMESign.csproj --configuration Release --runtime win-x64 --self
   -o .\publish\win-x64
 ```
 
-発行フォルダーには`IMESign.exe`が1つだけ生成され、.NET Desktop Runtimeの事前導入は不要です。WPF互換性のためトリミングは無効です。配布サイズを抑えるため単一ファイル圧縮を有効にしています。起動時にアセンブリを解凍するため起動時間とメモリ使用量が増える可能性がありますが、この候補での実機測定は未実施です。PDBファイルは発行しません。SDKのsingle-file hostに残るPEデバッグ参照は配布用コピーで除去し、その前後でファイル長が変わらず、差分がPEデバッグ情報の領域だけに限定されることをパッケージングツールで検証します。GitHub Release用の本文案は[RELEASE_NOTES_v1.0.0.md](RELEASE_NOTES_v1.0.0.md)にあります。
+発行フォルダーには`IMESign.exe`が1つだけ生成され、.NET Desktop Runtimeの事前導入は不要です。WPF互換性のためトリミングは無効です。配布サイズを抑えるため単一ファイル圧縮を有効にしています。起動時にアセンブリを解凍するため環境によって起動時間やメモリ使用量に影響する場合があります。PDBファイルは発行しません。SDKのsingle-file hostに残るPEデバッグ参照は配布用コピーで除去し、その前後でファイル長が変わらず、差分がPEデバッグ情報の領域だけに限定されることをパッケージングツールで検証します。
 
 ```powershell
 dotnet run --no-restore --project .\validation\Packaging\Packaging.csproj --configuration Release -- `
@@ -97,7 +110,7 @@ dotnet build .\IMESign.csproj --configuration Debug --no-restore -p:IMESignEnabl
 
 ## リソース
 
-状態表示画像は`Assets/ImeOn.png`と`Assets/ImeOff.png`、アプリケーションアイコンは`Assets/IMESign.ico`です。ON/OFF画像はCodexが生成し、ユーザーが編集したものです。ICOは`validation/IconGenerator`のWPFベクター図形だけから生成し、外部画像・ロゴ・フォントファイルを使っていません。PNGは平坦化された画像で、埋め込みXMP情報は向きなどの技術情報のみです。生成時にフォントを指定・記録した資料はなく、画像だけから書体の由来までは特定できません。画像内の文字はピクセルとして含まれ、フォントファイル自体は同梱されません。
+状態表示画像は`Assets/ImeOn.png`と`Assets/ImeOff.png`、アプリケーションアイコンは`Assets/IMESign.ico`です。ICOの元図形と生成手順は`validation/IconGenerator`にあります。
 
 ## プライバシーとセキュリティ
 
@@ -105,16 +118,15 @@ IMESignはネットワーク通信やテレメトリを行わず、入力文字�
 
 ## ライセンス
 
-ソースコードと同梱画像（`ImeOn.png`、`ImeOff.png`、`IMESign.ico`）は[MITライセンス](LICENSE)で提供します（Copyright (c) 2026 kani-oss）。Codex生成の出力は、適用される法令の範囲で利用者が所有するというOpenAI利用規約に基づき、ユーザー編集分と合わせてこのライセンスで提供します。生成画像は一意とは限らず、第三者の出力との類似性を完全に否定できる記録はありません。[OpenAI利用規約](https://openai.com/policies/terms-of-use/)
+ソースコードと同梱画像（`ImeOn.png`、`ImeOff.png`、`IMESign.ico`）は[MITライセンス](LICENSE)で提供します（Copyright (c) 2026 kani-oss）。PNGはCodex生成後にユーザーが編集し、ICOはプロジェクト内のベクター図形から生成しました。第三者の画像・フォントファイルは含みません。Codex出力の利用者による所有は適用法令と[OpenAI利用規約](https://openai.com/policies/terms-of-use/)に従い、生成物の一意性は保証されません。
 
 ## 不具合報告・改善提案
 
-GitHubリポジトリ公開後、Issuesで不具合報告や改善提案を受け付ける予定です。公開先は未確定のため、URLはまだ設定していません。報告にはWindowsのバージョン、IME、再現手順、期待した結果と実際の結果を含めてください。入力内容や個人情報、未確認の診断ログは投稿しないでください。
+不具合報告や改善提案には、[GitHubリポジトリ](https://github.com/kani-oss/IMESign)のIssuesを利用してください。Windowsのバージョン、IME、再現手順、期待した結果と実際の結果を記載し、入力内容や個人情報、未確認の診断ログを投稿しないでください。脆弱性の詳細は公開Issueへ投稿せず、[セキュリティ方針](SECURITY.md)を確認してください。
 
 ## 開発ドキュメント
 
 - [仕様](SPEC.md)
-- [開発ロードマップ](ROADMAP.md)
 - [開発ルール](AGENTS.md)
 - [変更履歴](CHANGELOG.md)
 - [貢献ガイド](CONTRIBUTING.md)

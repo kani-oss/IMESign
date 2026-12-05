@@ -1,6 +1,6 @@
 # 貢献ガイド
 
-不具合報告、改善提案、Pull Requestを歓迎します。公開先が確定した後はGitHub IssuesとPull Requestsを利用してください。
+不具合報告、改善提案、Pull Requestを歓迎します。IssueやPull Requestは[GitHubリポジトリ](https://github.com/kani-oss/IMESign)を利用してください。
 
 ## 開発環境
 

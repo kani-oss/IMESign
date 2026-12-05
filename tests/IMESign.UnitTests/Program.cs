@@ -2,6 +2,7 @@ using IMESign;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 
 namespace IMESign.UnitTests;
 
@@ -227,13 +228,38 @@ internal static class Program
         True(text.Contains("未検証", StringComparison.Ordinal), "unverified Office support should be labeled");
         True(text.Contains("MIT License / Copyright (c) 2026 kani-oss", StringComparison.Ordinal), "the confirmed license and copyright should be displayed");
         True(text.Contains("ソースコード・同梱PNG・アプリアイコンに適用", StringComparison.Ordinal), "the MIT license should cover source and bundled images");
+        var repositoryLink = FindHyperlink((DependencyObject)window.Content!);
+        True(repositoryLink?.NavigateUri?.AbsoluteUri == "https://github.com/kani-oss/IMESign",
+            "the public repository should be shown as a clickable URL");
         window.Close();
+    }
+
+    /// <summary>About画面の論理ツリーから最初のクリック可能リンクを探す。</summary>
+    /// <param name="element">再帰検索を始めるWPF要素。</param>
+    /// <returns>見つかったリンク。存在しない場合はnull。</returns>
+    private static Hyperlink? FindHyperlink(DependencyObject element)
+    {
+        if (element is TextBlock textBlock)
+        {
+            var hyperlink = textBlock.Inlines.OfType<Hyperlink>().FirstOrDefault();
+            if (hyperlink is not null) return hyperlink;
+        }
+
+        foreach (var child in System.Windows.LogicalTreeHelper.GetChildren(element).OfType<DependencyObject>())
+        {
+            var hyperlink = FindHyperlink(child);
+            if (hyperlink is not null) return hyperlink;
+        }
+
+        return null;
     }
 
     /// <summary>About画面内の文字要素を再帰的に連結し、利用者向け情報を検査する。</summary>
     private static string FindText(DependencyObject element)
     {
-        if (element is TextBlock textBlock) return textBlock.Text + " ";
+        // Hyperlinkを含むTextBlockではTextプロパティだけに表示文字が格納されないため、TextRangeから取得する。
+        if (element is TextBlock textBlock)
+            return new TextRange(textBlock.ContentStart, textBlock.ContentEnd).Text + " ";
         return string.Concat(System.Windows.LogicalTreeHelper.GetChildren(element)
             .OfType<DependencyObject>()
             .Select(FindText));
