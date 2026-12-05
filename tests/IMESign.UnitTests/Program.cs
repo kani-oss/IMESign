@@ -217,7 +217,7 @@ internal static class Program
         True(bitmap.Width >= 16 && bitmap.Height >= 16, "tray icon should contain a usable raster frame");
     }
 
-    /// <summary>About画面に版番号、互換性制約、MIT方針と権利確認中の表示が含まれることを検証する。</summary>
+    /// <summary>About画面に版番号、互換性制約、MITライセンスの適用範囲が含まれることを検証する。</summary>
     private static void AboutWindowShowsVersionAndConstraints()
     {
         var window = new AboutWindow();
@@ -226,7 +226,7 @@ internal static class Program
         True(text.Contains("動作しない、または動作がおかしいアプリケーションがある可能性があります", StringComparison.Ordinal), "application compatibility constraints should be explained");
         True(text.Contains("未検証", StringComparison.Ordinal), "unverified Office support should be labeled");
         True(text.Contains("MIT License / Copyright (c) 2026 kani-oss", StringComparison.Ordinal), "the confirmed license and copyright should be displayed");
-        True(text.Contains("同梱画像の権利関係：確認中", StringComparison.Ordinal), "unconfirmed bundled image rights must remain explicit");
+        True(text.Contains("ソースコード・同梱PNG・アプリアイコンに適用", StringComparison.Ordinal), "the MIT license should cover source and bundled images");
         window.Close();
     }
 

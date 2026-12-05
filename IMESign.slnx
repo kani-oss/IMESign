@@ -4,4 +4,5 @@
   <Project Path="validation\ImeProbe\ImeProbe.csproj" />
   <Project Path="validation\IconGenerator\IconGenerator.csproj" />
   <Project Path="validation\AssetsGenerator\AssetsGenerator.csproj" />
+  <Project Path="validation\Packaging\Packaging.csproj" />
 </Solution>

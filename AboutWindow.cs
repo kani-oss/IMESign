@@ -55,7 +55,7 @@ internal sealed class AboutWindow : Window
         content.Children.Add(Section("アプリケーション対応と制約",
             "動作しない、または動作がおかしいアプリケーションがある可能性があります。Microsoft Office製品は実機未検証です."));
         content.Children.Add(Section("開発技術", "C# / .NET 10 / WPF / Windows Forms"));
-        content.Children.Add(Section("ライセンス・公開先", "MIT License / Copyright (c) 2026 kani-oss\n同梱画像の権利関係：確認中\nGitHub公開先：未設定"));
+        content.Children.Add(Section("ライセンス・公開先", "MIT License / Copyright (c) 2026 kani-oss\nソースコード・同梱PNG・アプリアイコンに適用\nGitHub公開先：未設定"));
 
         var close = new System.Windows.Controls.Button
         {

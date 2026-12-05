@@ -49,14 +49,30 @@ dotnet restore .\IMESign.slnx --configfile .\NuGet.Config
 dotnet build .\IMESign.slnx --no-restore
 ```
 
-ソリューションには製品、単体テスト、IMEプローブ、アイコン生成、画像検証の5プロジェクトが含まれます。.NET Analyzersは通常のビルドで実行されます。
+ソリューションには製品、単体テスト、IMEプローブ、アイコン生成、画像検証、配布パッケージ作成の6プロジェクトが含まれます。.NET Analyzersは通常のビルドで実行されます。
 
 自己完結型のWindows x64発行物を作る場合は、ランタイムIDを指定して復元してから発行します。
 
 ```powershell
 dotnet restore .\IMESign.csproj --runtime win-x64 --configfile .\NuGet.Config
-dotnet publish .\IMESign.csproj --configuration Release --runtime win-x64 --self-contained true --no-restore -o .\publish\win-x64
+dotnet publish .\IMESign.csproj --configuration Release --runtime win-x64 --self-contained true --no-restore `
+  -p:PublishSingleFile=true `
+  -p:EnableCompressionInSingleFile=true `
+  -p:IncludeNativeLibrariesForSelfExtract=true `
+  -p:PublishTrimmed=false `
+  -p:DebugSymbols=false `
+  -p:DebugType=None `
+  -o .\publish\win-x64
 ```
+
+発行フォルダーには`IMESign.exe`が1つだけ生成され、.NET Desktop Runtimeの事前導入は不要です。WPF互換性のためトリミングは無効です。配布サイズを抑えるため単一ファイル圧縮を有効にしています。起動時にアセンブリを解凍するため起動時間とメモリ使用量が増える可能性がありますが、この候補での実機測定は未実施です。PDBファイルは発行しません。SDKのsingle-file hostに残るPEデバッグ参照は配布用コピーで除去し、その前後でファイル長が変わらず、差分がPEデバッグ情報の領域だけに限定されることをパッケージングツールで検証します。GitHub Release用の本文案は[RELEASE_NOTES_v1.0.0.md](RELEASE_NOTES_v1.0.0.md)にあります。
+
+```powershell
+dotnet run --no-restore --project .\validation\Packaging\Packaging.csproj --configuration Release -- `
+  .\publish\win-x64 .\publish\release-v1.0.0
+```
+
+配布ツールは配布用コピーからPEデバッグディレクトリとその参照データを除去し、`publish\release-v1.0.0\IMESign-v1.0.0-win-x64`にEXE、プロジェクトの`LICENSE`、.NETのライセンスと第三者通知、Windows SDKのライセンスと第三者通知を作成し、同階層に`IMESign-v1.0.0-win-x64.zip`を作ります。PE後処理で変更されるのはデバッグ情報の領域だけで、単一ファイルバンドル本体の他のバイトが保持されたことも検査します。発行元EXEは変更せず、出力先がすでに存在するときは上書きしません。
 
 ## 自動テスト
 
@@ -81,7 +97,7 @@ dotnet build .\IMESign.csproj --configuration Debug --no-restore -p:IMESignEnabl
 
 ## リソース
 
-状態表示画像は`Assets/ImeOn.png`と`Assets/ImeOff.png`、アプリケーションアイコンは`Assets/IMESign.ico`です。アイコンの元図形と生成手順は`validation/IconGenerator`にあります。アイコンのプレビュー画像はソースから再生成できます。
+状態表示画像は`Assets/ImeOn.png`と`Assets/ImeOff.png`、アプリケーションアイコンは`Assets/IMESign.ico`です。ON/OFF画像はCodexが生成し、ユーザーが編集したものです。ICOは`validation/IconGenerator`のWPFベクター図形だけから生成し、外部画像・ロゴ・フォントファイルを使っていません。PNGは平坦化された画像で、埋め込みXMP情報は向きなどの技術情報のみです。生成時にフォントを指定・記録した資料はなく、画像だけから書体の由来までは特定できません。画像内の文字はピクセルとして含まれ、フォントファイル自体は同梱されません。
 
 ## プライバシーとセキュリティ
 
@@ -89,7 +105,7 @@ IMESignはネットワーク通信やテレメトリを行わず、入力文字�
 
 ## ライセンス
 
-ソースコードは[MITライセンス](LICENSE)で提供します（Copyright (c) 2026 kani-oss）。同梱画像の権利関係は別途確認中です。画像を再配布・改変する場合は、権利関係が確認できるまでお待ちください。
+ソースコードと同梱画像（`ImeOn.png`、`ImeOff.png`、`IMESign.ico`）は[MITライセンス](LICENSE)で提供します（Copyright (c) 2026 kani-oss）。Codex生成の出力は、適用される法令の範囲で利用者が所有するというOpenAI利用規約に基づき、ユーザー編集分と合わせてこのライセンスで提供します。生成画像は一意とは限らず、第三者の出力との類似性を完全に否定できる記録はありません。[OpenAI利用規約](https://openai.com/policies/terms-of-use/)
 
 ## 不具合報告・改善提案
 

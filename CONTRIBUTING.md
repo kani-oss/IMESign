@@ -18,7 +18,7 @@ dotnet build .\IMESign.slnx --no-restore
 dotnet run --no-build --no-restore --project .\tests\IMESign.UnitTests\IMESign.UnitTests.csproj
 ```
 
-ソリューションビルドでは全5プロジェクトを.NET Analyzersで解析します。テストプロジェクトはコンソールランナーのため、実行結果の成功件数を確認してください。
+ソリューションビルドでは全6プロジェクトを.NET Analyzersで解析します。テストプロジェクトはコンソールランナーのため、実行結果の成功件数を確認してください。
 
 ## コーディング
 
