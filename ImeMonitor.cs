@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 using System.Windows.Automation;
 using System.Windows.Threading;
 
@@ -17,6 +18,15 @@ internal sealed class ImeMonitor : IDisposable
     private readonly AppSettings _settings;
     private readonly DispatcherTimer _timer;
     private readonly WinEventDelegate _callback;
+    private readonly AutomationFocusWorker _automationWorker;
+    private AutomationFocusElement _automationFocus = AutomationFocusElement.Unavailable("NoFocusedElement");
+    private long _automationFocusGeneration = -1;
+    private IntPtr _automationFocusRoot;
+    private long _automationFocusReceivedTimestamp;
+    private long _lastAppliedAutomationRequestId;
+    private long _lastLoggedAutomationTimeoutRequestId;
+    private long _nextAutomationRequestId;
+    private long _focusGeneration;
     // 以下の状態はサンプル間の差分検出に使う。HWNDはログへ出さず、毎回前面ルートを検証してから使う。
     private IntPtr _lastFocusWindow;
     private long _lastFocusTimestamp;
@@ -30,7 +40,7 @@ internal sealed class ImeMonitor : IDisposable
     private bool _foregroundEvent;
     private IntPtr _foregroundEventWindow;
     private IntPtr _lastForegroundRoot;
-    private bool _disposed;
+    private volatile bool _disposed;
     private DateTimeOffset _lastSampleLog = DateTimeOffset.MinValue;
 
     /// <summary>取得器、表示窓、共有設定を受け取り、UIスレッド上のサンプルタイマーを準備する。</summary>
@@ -40,6 +50,7 @@ internal sealed class ImeMonitor : IDisposable
         _indicator = indicator;
         _settings = settings;
         _callback = OnWinEvent;
+        _automationWorker = new AutomationFocusWorker(QueryFocusedElement, QueueAutomationResult);
         _timer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromMilliseconds(250)
@@ -113,12 +124,14 @@ internal sealed class ImeMonitor : IDisposable
     {
         if (eventType == EventSystemForeground)
         {
+            Interlocked.Increment(ref _focusGeneration);
             _foregroundEvent = true;
             _foregroundEventWindow = hwnd;
             DiagnosticLog.Write("WINEVENT_FOREGROUND", $"WindowPresent={hwnd != IntPtr.Zero}");
         }
         else if (eventType == EventObjectFocus)
         {
+            Interlocked.Increment(ref _focusGeneration);
             _focusEvent = true;
             _focusEventWindow = hwnd;
             _lastFocusWindow = hwnd;
@@ -153,15 +166,29 @@ internal sealed class ImeMonitor : IDisposable
         _focusEvent = _foregroundEvent = false;
         _focusEventWindow = _foregroundEventWindow = IntPtr.Zero;
 
-        var automation = GetFocusedElement();
         var (guiFocus, caretWindow, guiFocusResult) = GetGuiFocus(foreground);
+        var foregroundRoot = GetRootOwner(foreground);
+        if (foregroundRoot != IntPtr.Zero && foregroundRoot != _lastForegroundRoot)
+        {
+            // WinEventを取りこぼしても、実際のRootOwner変更で前世代のUIA結果を無効にする。
+            Interlocked.Increment(ref _focusGeneration);
+        }
+        var focusGeneration = Interlocked.Read(ref _focusGeneration);
+        if (foregroundRoot != IntPtr.Zero)
+        {
+            // 呼出しは専用MTAへ非同期に渡す。Dispatcherは照会完了を待たず、周期処理を続ける。
+            var request = new AutomationFocusRequest(++_nextAutomationRequestId, focusGeneration, foregroundRoot, guiFocus);
+            if (!_automationWorker.Request(request))
+                DiagnosticLog.Write("AUTOMATION_REQUEST_REJECTED", "Reason=WorkerStopping");
+        }
+        CheckAutomationTimeout(focusGeneration, foregroundRoot);
+        var automation = GetCurrentAutomationFocus(focusGeneration, foregroundRoot);
         var automationBelongs = IsInForegroundTree(automation.Window, foreground);
         var guiFocusBelongs = IsInForegroundTree(guiFocus, foreground);
         var caretBelongs = IsInForegroundTree(caretWindow, foreground);
         var cachedFocus = _lastFocusWindow;
         var cachedFocusFresh = focusEvent && Environment.TickCount64 - _lastFocusTimestamp <= 2_000;
         var cachedFocusBelongs = IsInForegroundTree(cachedFocus, foreground);
-        var foregroundRoot = GetRootOwner(foreground);
         var foregroundRootChanged = foregroundRoot != IntPtr.Zero && foregroundRoot != _lastForegroundRoot;
         var foregroundEventBelongs = foregroundEvent && IsInForegroundTree(foregroundEventWindow, foreground);
         var isTaskbarSurface = IsTaskbarSurface(foreground);
@@ -269,50 +296,115 @@ internal sealed class ImeMonitor : IDisposable
         _lastTextInputFocused = textInputFocused;
     }
 
-    /// <summary>UIAからフォーカス要素の種類と編集可能性だけを取得し、文字列値は読み取らない。</summary>
-    private static FocusedElement GetFocusedElement()
+    /// <summary>
+    /// 専用MTAワーカーからだけ呼ばれ、現在要素の分類属性を値へ写す。
+    /// AutomationElementやPatternなどCOMラッパーはこのメソッドの外へ返さない。
+    /// </summary>
+    private static AutomationFocusElement QueryFocusedElement()
     {
-        var unavailable = new FocusedElement(IntPtr.Zero, "NoFocusedElement", "None",
-            FocusControlKind.Unknown, false, null, false, null, false);
+        var focused = AutomationElement.FocusedElement;
+        if (focused is null) return AutomationFocusElement.Unavailable("NoFocusedElement");
+
+        // UIAから要素の種類と編集可能性だけを読む。Name、Value、DocumentRangeの本文は要求しない。
+        var type = focused.Current.ControlType;
+        var controlKind = ClassifyControlType(type);
+        var controlType = type.ProgrammaticName;
+        var isKeyboardFocusable = focused.Current.IsKeyboardFocusable;
+        var hasValuePattern = focused.TryGetCurrentPattern(ValuePattern.Pattern, out var valuePatternObject);
+        bool? valueIsReadOnly = hasValuePattern && valuePatternObject is ValuePattern valuePattern
+            ? valuePattern.Current.IsReadOnly : null;
+        var hasTextPattern = focused.TryGetCurrentPattern(TextPattern.Pattern, out var textPatternObject);
+        bool? textIsReadOnly = null;
+        if (hasTextPattern && textPatternObject is TextPattern textPattern)
+        {
+            var attribute = textPattern.DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
+            if (attribute is bool readOnly) textIsReadOnly = readOnly;
+        }
+        var hwnd = new IntPtr(focused.Current.NativeWindowHandle);
+        var source = hwnd == IntPtr.Zero ? "FocusedElementWithoutWindowHandle" : "UIAutomationFocusedElement";
+        return new AutomationFocusElement(true, hwnd, source, controlType, controlKind, hasValuePattern,
+            valueIsReadOnly, hasTextPattern, textIsReadOnly, isKeyboardFocusable);
+    }
+
+    /// <summary>ワーカー結果をUI Dispatcherへ非同期転送する。ここでは照会結果を待たない。</summary>
+    /// <param name="result">UI Automationの値だけを含む結果。</param>
+    private void QueueAutomationResult(AutomationFocusResult result)
+    {
+        if (_disposed) return;
+        var dispatcher = _timer.Dispatcher;
+        if (dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished) return;
         try
         {
-            var focused = AutomationElement.FocusedElement;
-            if (focused is null) return unavailable;
-            // UIAから種類と編集可能性だけを読む。Name/Value/DocumentRangeテキスト等の個人情報は取得しない。
-            var type = focused.Current.ControlType;
-            var controlKind = ClassifyControlType(type);
-            var controlType = type.ProgrammaticName;
-            var isKeyboardFocusable = focused.Current.IsKeyboardFocusable;
-            var hasValuePattern = focused.TryGetCurrentPattern(ValuePattern.Pattern, out var valuePatternObject);
-            bool? valueIsReadOnly = hasValuePattern && valuePatternObject is ValuePattern valuePattern
-                ? valuePattern.Current.IsReadOnly : null;
-            var hasTextPattern = focused.TryGetCurrentPattern(TextPattern.Pattern, out var textPatternObject);
-            bool? textIsReadOnly = null;
-            if (hasTextPattern && textPatternObject is TextPattern textPattern)
-            {
-                var attribute = textPattern.DocumentRange.GetAttributeValue(TextPattern.IsReadOnlyAttribute);
-                if (attribute is bool readOnly) textIsReadOnly = readOnly;
-            }
-            var hwnd = new IntPtr(focused.Current.NativeWindowHandle);
-            var source = hwnd == IntPtr.Zero ? "FocusedElementWithoutWindowHandle" : "UIAutomationFocusedElement";
-            return new FocusedElement(hwnd, source, controlType, controlKind, hasValuePattern,
-                valueIsReadOnly, hasTextPattern, textIsReadOnly, isKeyboardFocusable);
+            _ = dispatcher.BeginInvoke(DispatcherPriority.Background,
+                new Action(() => ApplyAutomationResult(result)));
         }
-        catch (ElementNotAvailableException ex)
+        catch (InvalidOperationException exception)
         {
-            DiagnosticLog.WriteException("FOCUS_QUERY_EXCEPTION", ex);
-            return unavailable with { Source = $"Exception_{ex.GetType().Name}" };
+            DiagnosticLog.WriteException("AUTOMATION_RESULT_DISPATCH_FAILED", exception);
         }
-        catch (InvalidOperationException ex)
+    }
+
+    /// <summary>UIスレッドで要求世代と前面ルートを再確認し、まだ有効な値だけをキャッシュする。</summary>
+    /// <param name="result">MTAワーカーから届いたUIA値。</param>
+    private void ApplyAutomationResult(AutomationFocusResult result)
+    {
+        if (_disposed) return;
+        var generationBefore = Interlocked.Read(ref _focusGeneration);
+        var foreground = SafeGetForegroundWindow(out _);
+        var foregroundRoot = GetRootOwner(foreground);
+        var currentGuiFocus = GetGuiFocus(foreground).Focus;
+        var generationAfter = Interlocked.Read(ref _focusGeneration);
+        if (generationBefore != generationAfter || !AutomationFocusResultPolicy.IsCurrent(
+                result, generationAfter, foregroundRoot, currentGuiFocus, _lastAppliedAutomationRequestId))
         {
-            DiagnosticLog.WriteException("FOCUS_QUERY_EXCEPTION", ex);
-            return unavailable with { Source = $"Exception_{ex.GetType().Name}" };
+            DiagnosticLog.Write("AUTOMATION_RESULT_IGNORED", "Reason=StaleGenerationSequenceOrForeground");
+            return;
         }
-        catch (COMException ex)
+
+        _lastAppliedAutomationRequestId = result.Request.RequestId;
+        _automationFocus = result.Element;
+        _automationFocusGeneration = result.Request.FocusGeneration;
+        _automationFocusRoot = result.Request.ForegroundRoot;
+        _automationFocusReceivedTimestamp = Stopwatch.GetTimestamp();
+        DiagnosticLog.Write("AUTOMATION_RESULT",
+            $"Failure={result.Failure} ElapsedMs={result.ElapsedMilliseconds} ElementAvailable={result.Element.Available} Exception={result.ExceptionType ?? "None"}");
+    }
+
+    /// <summary>低速・停止した同期照会をUI側から監視し、古いUIAキャッシュを直ちに無効にする。</summary>
+    /// <param name="focusGeneration">現在のWinEvent世代。</param>
+    /// <param name="foregroundRoot">現在の前面RootOwner。</param>
+    private void CheckAutomationTimeout(long focusGeneration, IntPtr foregroundRoot)
+    {
+        var active = _automationWorker.ActiveCall;
+        if (active is not { TimedOut: true } call || call.Request.FocusGeneration != focusGeneration
+            || call.Request.ForegroundRoot != foregroundRoot)
+            return;
+
+        if (_lastLoggedAutomationTimeoutRequestId != call.Request.RequestId)
         {
-            DiagnosticLog.WriteException("FOCUS_QUERY_EXCEPTION", ex);
-            return unavailable with { Source = $"Exception_{ex.GetType().Name}" };
+            _lastLoggedAutomationTimeoutRequestId = call.Request.RequestId;
+            DiagnosticLog.Write("AUTOMATION_QUERY_TIMEOUT",
+                $"RequestId={call.Request.RequestId} TimeoutMs={(long)AutomationFocusWorker.DefaultTimeout.TotalMilliseconds}");
         }
+
+        // UIA呼び出しはまだ実行中でも、以前の情報で入力可能と誤判定しない。
+        _automationFocus = AutomationFocusElement.Unavailable("TimedOut");
+        _automationFocusGeneration = -1;
+        _automationFocusRoot = IntPtr.Zero;
+        _automationFocusReceivedTimestamp = 0;
+    }
+
+    /// <summary>現在のフォーカス世代・ウィンドウと短い有効期間が揃うUIA値だけを返す。</summary>
+    /// <param name="focusGeneration">現在のWinEvent世代。</param>
+    /// <param name="foregroundRoot">現在前面のRootOwner。</param>
+    /// <returns>有効なキャッシュ。期限切れ・世代違いの場合は入力根拠のない値。</returns>
+    private AutomationFocusElement GetCurrentAutomationFocus(long focusGeneration, IntPtr foregroundRoot)
+    {
+        if (_automationFocusGeneration != focusGeneration || _automationFocusRoot != foregroundRoot
+            || _automationFocusReceivedTimestamp == 0
+            || Stopwatch.GetElapsedTime(_automationFocusReceivedTimestamp) > TimeSpan.FromMilliseconds(750))
+            return AutomationFocusElement.Unavailable("NoCurrentAutomationResult");
+        return _automationFocus;
     }
 
     /// <summary>UIA標準型をテキスト欄、表セル、非テキスト操作、その他へ分類する。</summary>
@@ -400,11 +492,6 @@ internal sealed class ImeMonitor : IDisposable
         }
     }
 
-    /// <summary>UIAフォーカス要素の識別情報と編集可否だけを保持する。文字列内容は持たない。</summary>
-    private readonly record struct FocusedElement(IntPtr Window, string Source, string ControlType,
-        FocusControlKind ControlKind, bool HasValuePattern, bool? ValueIsReadOnly,
-        bool HasTextPattern, bool? TextIsReadOnly, bool IsKeyboardFocusable);
-
     /// <summary>候補HWNDが有効で、前面ウィンドウと同じRootOwner配下か検証する。</summary>
     /// <param name="candidate">検証するフォーカス候補。</param>
     /// <param name="foreground">現在の前面ウィンドウ。</param>
@@ -466,6 +553,7 @@ internal sealed class ImeMonitor : IDisposable
         _disposed = true;
         _timer.Stop();
         _timer.Tick -= OnTick;
+        _automationWorker.Dispose();
         var focusUnhooked = SafeUnhook(_focusHook, "Focus");
         var foregroundUnhooked = SafeUnhook(_foregroundHook, "Foreground");
         DiagnosticLog.Write("MONITOR_STOP", $"TimerStopped={!_timer.IsEnabled} FocusUnhooked={focusUnhooked} ForegroundUnhooked={foregroundUnhooked}");

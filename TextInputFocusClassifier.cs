@@ -31,11 +31,11 @@ internal static class TextInputFocusClassifier
             // 属性がtrueなら選択用キャレットの可能性があるため入力欄として扱わない。
             FocusControlKind.Document => isKeyboardFocusable && hasTextPattern
                                          && (textIsReadOnly == false || (textIsReadOnly is null && hasCurrentCaret)),
-            // CalcのセルはDataItemとして公開される場合がある。セル選択はキャレットなし、セル編集はキャレットありで区別する。
+            // 表計算ソフトのセルはDataItemとして公開される場合がある。セル選択はキャレットなし、セル編集はキャレットありで区別する。
             FocusControlKind.SpreadsheetCell => hasCurrentCaret,
             // ボタンやメニューに古いキャレットが残っても入力欄と誤認しない。
             FocusControlKind.NonTextControl => false,
-            // Calcなど独自セル編集ではUIAパターンが不足する場合があるため、現在のキャレットを代替根拠にする。
+            // 独自のセル編集ではUIAパターンが不足する場合があるため、現在のキャレットを代替根拠にする。
             // 独自描画エディターはEdit/Documentとして公開されないことがあるため、公開されたフォーカス情報も補助根拠にする。
             // UIAが現在の要素をキーボードフォーカス可能と報告し、同じ前面GUIスレッドに実フォーカスがある場合は補完する。
             _ => hasCurrentCaret || (isKeyboardFocusable && hasCurrentGuiFocus)

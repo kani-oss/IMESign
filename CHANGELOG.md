@@ -18,5 +18,5 @@
 
 ### Notes
 - Windows 11とMicrosoft IMEを対象とする。アプリケーションごとの動作には技術的な差がある。
-- OpenOffice Calc固有のセル選択・編集判定は対象外。Microsoft ExcelとWordは実機未検証。
-- MITライセンス採用方針。著作権者表記と同梱画像の権利確認後にLICENSEを追加する。
+- アプリケーション固有のセル選択・編集判定は対象外。Microsoft ExcelとWordは実機未検証。
+- ソースコードにMITライセンスを適用し、LICENSEを追加。著作権者はkani-oss（2026年）。同梱画像の権利関係は別途確認中。

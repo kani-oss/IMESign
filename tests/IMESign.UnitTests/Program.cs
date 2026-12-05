@@ -57,6 +57,11 @@ internal static class Program
             ("editable UIA controls and live caret identify text input", EditableFocusSignalsAreAccepted),
             ("buttons and navigation without a caret are not text input", NonTextFocusIsRejected),
             ("custom editor focus without UIA edit pattern can be recognized", CustomEditorFocusIsRecognized),
+            ("UIA request returns without waiting for a delayed provider", AutomationRequestDoesNotBlockCaller),
+            ("a timed-out UIA call stays single-flight and coalesces pending requests", AutomationTimeoutStaysSingleFlight),
+            ("UIA provider exceptions become unavailable results", AutomationProviderExceptionIsContained),
+            ("UIA shutdown does not wait for an in-flight provider", AutomationShutdownDoesNotWait),
+            ("old UIA results are rejected by request, focus generation, and window", StaleAutomationResultsAreRejected),
             ("spreadsheet cell selection differs from cell editing", SpreadsheetCellSelectionIsSuppressed),
             ("text document needs writable TextPattern and keyboard focus", DocumentRequiresWritableTextPattern),
             ("non-input focus and unknown IME state never request a popup", PopupPolicySuppressesNonInputActions),
@@ -212,15 +217,16 @@ internal static class Program
         True(bitmap.Width >= 16 && bitmap.Height >= 16, "tray icon should contain a usable raster frame");
     }
 
-    /// <summary>About画面にプロジェクト版番号と未確定情報の明示が含まれることを検証する。</summary>
+    /// <summary>About画面に版番号、互換性制約、MIT方針と権利確認中の表示が含まれることを検証する。</summary>
     private static void AboutWindowShowsVersionAndConstraints()
     {
         var window = new AboutWindow();
         Equal("1.0.0", typeof(App).Assembly.GetName().Version?.ToString(3));
         var text = FindText((DependencyObject)window.Content!);
-        True(text.Contains("動作しない、または動作がおかしい場合があります", StringComparison.Ordinal), "application compatibility constraints should be explained");
+        True(text.Contains("動作しない、または動作がおかしいアプリケーションがある可能性があります", StringComparison.Ordinal), "application compatibility constraints should be explained");
         True(text.Contains("未検証", StringComparison.Ordinal), "unverified Office support should be labeled");
-        True(text.Contains("ライセンス：未確定", StringComparison.Ordinal), "unconfirmed license must not be invented");
+        True(text.Contains("MIT License / Copyright (c) 2026 kani-oss", StringComparison.Ordinal), "the confirmed license and copyright should be displayed");
+        True(text.Contains("同梱画像の権利関係：確認中", StringComparison.Ordinal), "unconfirmed bundled image rights must remain explicit");
         window.Close();
     }
 
@@ -650,6 +656,181 @@ internal static class Program
         True(!TextInputFocusClassifier.CanAcceptText(FocusControlKind.NonTextControl, false, null, false, null,
             isKeyboardFocusable: true, hasCurrentCaret: false, hasCurrentGuiFocus: true),
             "known buttons and menus must not use the custom-editor fallback");
+    }
+
+    /// <summary>要求登録が遅いUIAプロバイダーの完了待ちをせず、結果だけを後から受け取ることを検証する。</summary>
+    private static void AutomationRequestDoesNotBlockCaller()
+    {
+        using var queryStarted = new ManualResetEventSlim();
+        using var releaseQuery = new ManualResetEventSlim();
+        using var resultReceived = new ManualResetEventSlim();
+        var worker = new AutomationFocusWorker(() =>
+        {
+            queryStarted.Set();
+            releaseQuery.Wait(TimeSpan.FromSeconds(3));
+            return SampleAutomationElement();
+        }, _ => resultReceived.Set());
+        try
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            True(worker.Request(new AutomationFocusRequest(1, 2, new IntPtr(10), new IntPtr(11))), "request should be queued");
+            watch.Stop();
+            True(watch.Elapsed < TimeSpan.FromMilliseconds(500), "queuing must not wait for provider completion");
+            True(queryStarted.Wait(TimeSpan.FromSeconds(2)), "the dedicated worker should start the provider call");
+            True(!resultReceived.IsSet, "the result must remain pending while the provider is blocked");
+        }
+        finally
+        {
+            releaseQuery.Set();
+            worker.Dispose();
+        }
+    }
+
+    /// <summary>UIA応答が遅れている間も並列照会を始めず、未処理要求を最新一件にまとめる。</summary>
+    private static void AutomationTimeoutStaysSingleFlight()
+    {
+        using var firstStarted = new ManualResetEventSlim();
+        using var releaseFirst = new ManualResetEventSlim();
+        using var twoResults = new CountdownEvent(2);
+        var results = new List<AutomationFocusResult>();
+        var resultLock = new object();
+        var queryCount = 0;
+        var activeCount = 0;
+        var maximumConcurrency = 0;
+        var worker = new AutomationFocusWorker(() =>
+        {
+            var call = Interlocked.Increment(ref queryCount);
+            var concurrent = Interlocked.Increment(ref activeCount);
+            UpdateMaximum(ref maximumConcurrency, concurrent);
+            try
+            {
+                if (call == 1)
+                {
+                    firstStarted.Set();
+                    releaseFirst.Wait(TimeSpan.FromSeconds(3));
+                }
+                return SampleAutomationElement();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeCount);
+            }
+        }, result =>
+        {
+            lock (resultLock) results.Add(result);
+            twoResults.Signal();
+        }, TimeSpan.FromMilliseconds(60));
+
+        try
+        {
+            True(worker.Request(new AutomationFocusRequest(1, 4, new IntPtr(20), new IntPtr(21))), "first request should be accepted");
+            True(firstStarted.Wait(TimeSpan.FromSeconds(2)), "the first call should become active");
+            True(SpinWait.SpinUntil(() => worker.ActiveCall?.TimedOut == true, TimeSpan.FromSeconds(2)),
+                "the UI-side watchdog should observe the timeout without cancelling the call");
+            True(worker.Request(new AutomationFocusRequest(2, 4, new IntPtr(20), new IntPtr(21))), "second request should be queued");
+            True(worker.Request(new AutomationFocusRequest(3, 4, new IntPtr(20), new IntPtr(21))), "newer request should replace the pending one");
+            Equal(1, Volatile.Read(ref queryCount));
+            Equal(1, Volatile.Read(ref maximumConcurrency));
+
+            releaseFirst.Set();
+            True(twoResults.Wait(TimeSpan.FromSeconds(2)), "the timed out call and latest pending request should complete");
+            lock (resultLock)
+            {
+                Equal(2, results.Count);
+                Equal(1L, results[0].Request.RequestId);
+                Equal(AutomationFocusFailure.TimedOut, results[0].Failure);
+                Equal(3L, results[1].Request.RequestId);
+                Equal(AutomationFocusFailure.None, results[1].Failure);
+            }
+            Equal(2, Volatile.Read(ref queryCount));
+            Equal(1, Volatile.Read(ref maximumConcurrency));
+        }
+        finally
+        {
+            releaseFirst.Set();
+            worker.Dispose();
+        }
+    }
+
+    /// <summary>COM/UIAプロバイダー例外を監視スレッド外へ伝えず、IME状態と異なる失敗として返す。</summary>
+    private static void AutomationProviderExceptionIsContained()
+    {
+        using var resultReceived = new ManualResetEventSlim();
+        AutomationFocusResult result = default;
+        var worker = new AutomationFocusWorker(
+            () => throw new InvalidOperationException("provider test failure"),
+            value => { result = value; resultReceived.Set(); });
+        try
+        {
+            True(worker.Request(new AutomationFocusRequest(1, 1, new IntPtr(30), new IntPtr(31))), "request should be accepted");
+            True(resultReceived.Wait(TimeSpan.FromSeconds(2)), "provider exception should return a result");
+            Equal(AutomationFocusFailure.ProviderException, result.Failure);
+            Equal("InvalidOperationException", result.ExceptionType);
+            True(!result.Element.Available, "failed UIA data must not be used as a focus target");
+        }
+        finally { worker.Dispose(); }
+    }
+
+    /// <summary>終了時にUIA呼び出しが停止中でも、Disposeが応答を待ち続けないことを確かめる。</summary>
+    private static void AutomationShutdownDoesNotWait()
+    {
+        using var queryStarted = new ManualResetEventSlim();
+        using var releaseQuery = new ManualResetEventSlim();
+        using var queryReturned = new ManualResetEventSlim();
+        var published = 0;
+        var worker = new AutomationFocusWorker(() =>
+        {
+            queryStarted.Set();
+            try { releaseQuery.Wait(TimeSpan.FromSeconds(3)); }
+            finally { queryReturned.Set(); }
+            return SampleAutomationElement();
+        }, _ => Interlocked.Increment(ref published));
+
+        True(worker.Request(new AutomationFocusRequest(1, 5, new IntPtr(40), new IntPtr(41))), "request should be accepted");
+        True(queryStarted.Wait(TimeSpan.FromSeconds(2)), "provider call should start");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        worker.Dispose();
+        watch.Stop();
+        True(watch.Elapsed < TimeSpan.FromMilliseconds(250), "shutdown should signal and return without joining the provider thread");
+        True(!worker.Request(new AutomationFocusRequest(2, 5, new IntPtr(40), new IntPtr(41))), "stopping workers must reject new requests");
+
+        releaseQuery.Set();
+        True(queryReturned.Wait(TimeSpan.FromSeconds(2)), "test provider should be released for clean test teardown");
+        True(worker.Stopped.Wait(TimeSpan.FromSeconds(2)), "the background thread should exit after the blocked provider returns");
+        Equal(0, Volatile.Read(ref published));
+    }
+
+    /// <summary>返却が遅れた結果を要求番号、フォーカス世代、前面ウィンドウの全てで拒否する。</summary>
+    private static void StaleAutomationResultsAreRejected()
+    {
+        var request = new AutomationFocusRequest(12, 7, new IntPtr(50), new IntPtr(51));
+        var result = new AutomationFocusResult(request, SampleAutomationElement(), AutomationFocusFailure.None, 10, null);
+        True(!AutomationFocusResultPolicy.IsCurrent(result, 7, new IntPtr(50), new IntPtr(51), 12),
+            "already applied request IDs are duplicates");
+        True(!AutomationFocusResultPolicy.IsCurrent(result, 8, new IntPtr(50), new IntPtr(51), 10),
+            "focus generation changes invalidate results");
+        True(!AutomationFocusResultPolicy.IsCurrent(result, 7, new IntPtr(52), new IntPtr(51), 10),
+            "foreground root changes invalidate results");
+        True(!AutomationFocusResultPolicy.IsCurrent(result, 7, new IntPtr(50), new IntPtr(52), 10),
+            "GUI focus changes invalidate results even inside the same foreground window");
+        True(AutomationFocusResultPolicy.IsCurrent(result, 7, new IntPtr(50), new IntPtr(51), 10),
+            "a newer result for the current root and generation is accepted");
+    }
+
+    /// <summary>ワーカー試験で使う、UIAオブジェクトを含まない編集可能要素の値スナップショット。</summary>
+    private static AutomationFocusElement SampleAutomationElement() => new(
+        true, new IntPtr(1), "TestProvider", "Edit", FocusControlKind.Edit,
+        true, false, false, null, true);
+
+    /// <summary>複数ワーカー照会の実測同時数の最大値を原子的に更新する。</summary>
+    private static void UpdateMaximum(ref int maximum, int value)
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref maximum);
+            if (current >= value || Interlocked.CompareExchange(ref maximum, value, current) == current)
+                return;
+        }
     }
 
     /// <summary>表計算セルの選択移動は抑止し、編集キャレットが出たときだけ入力扱いにする。</summary>

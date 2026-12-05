@@ -53,9 +53,9 @@ internal sealed class AboutWindow : Window
         content.Children.Add(Section("対応OS・IME",
             "Windows 11およびMicrosoft IMEをVersion 1.0の対象とします。状態を正確に取得できない場合は誤表示を避けるため表示しません。"));
         content.Children.Add(Section("アプリケーション対応と制約",
-            "Windowsメモ帳、Google Chrome、Visual Studio Codeで動作を確認しています。アプリケーションによってIME状態や入力欄の情報を取得できず、動作しない、または動作がおかしい場合があります。OpenOffice Calc固有のセル選択・編集判定は対象外です。Microsoft ExcelとWordは実機未検証です."));
+            "動作しない、または動作がおかしいアプリケーションがある可能性があります。Microsoft Office製品は実機未検証です."));
         content.Children.Add(Section("開発技術", "C# / .NET 10 / WPF / Windows Forms"));
-        content.Children.Add(Section("ライセンス・公開先", "MITライセンス採用方針（著作権者表記・画像権利は確認中）\nGitHub公開先：未設定"));
+        content.Children.Add(Section("ライセンス・公開先", "MIT License / Copyright (c) 2026 kani-oss\n同梱画像の権利関係：確認中\nGitHub公開先：未設定"));
 
         var close = new System.Windows.Controls.Button
         {

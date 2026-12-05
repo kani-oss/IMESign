@@ -302,7 +302,7 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>検証画面向けに対象アプリを固定ラベルへ変換する。プロセス名をログへ出さない。</summary>
+    /// <summary>検証画面向けに対象アプリを共通ラベルへ変換する。プロセス名をログへ出さない。</summary>
     private static string GetAppLabel(IntPtr hwnd)
     {
         if (hwnd == IntPtr.Zero) return "Other";
@@ -311,14 +311,7 @@ public partial class MainWindow : Window
             var threadId = GetWindowThreadProcessId(hwnd, out var processId);
             if (threadId == 0 || processId == 0) return "Other";
             var processName = Process.GetProcessById((int)processId).ProcessName;
-            return processName.ToLowerInvariant() switch
-            {
-                "notepad" => "Notepad",
-                "chrome" => "Chrome",
-                "code" => "VS Code",
-                "imeprobe" => "Probe",
-                _ => "Other"
-            };
+            return processName.Equals("ImeProbe", StringComparison.OrdinalIgnoreCase) ? "Probe" : "Target";
         }
         catch (Exception)
         {
@@ -326,8 +319,8 @@ public partial class MainWindow : Window
         }
     }
 
-    /// <summary>プローブ画面上で比較対象として表示する3アプリだけを選別する。</summary>
-    private static bool IsTargetApp(string appLabel) => appLabel is "Notepad" or "Chrome" or "VS Code";
+    /// <summary>プローブ自身以外の前面アプリを比較対象として扱う。</summary>
+    private static bool IsTargetApp(string appLabel) => appLabel == "Target";
 
     /// <summary>プローブプロジェクトのログ配置先を実行ディレクトリの親から探す。</summary>
     private static string FindProjectDirectory()
