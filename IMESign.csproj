@@ -1,0 +1,27 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>Assets\IMESign.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <!-- 診断ログは通常のDebug/Releaseビルドでは出さず、開発者が明示した場合だけ有効にする。 -->
+    <DefineConstants Condition="'$(IMESignEnableDiagnostics)' == 'true'">$(DefineConstants);IMESIGN_ENABLE_DIAGNOSTICS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\ImeOn.png" />
+    <Resource Include="Assets\ImeOff.png" />
+    <Resource Include="Assets\IMESign.ico" />
+    <None Remove="Assets\ImeOn.png;Assets\ImeOff.png;Assets\IMESign.ico" />
+    <Compile Remove="validation/**/*.cs;tests/**/*.cs" />
+    <Page Remove="validation/**/*.xaml;tests/**/*.xaml" />
+    <Content Remove="validation/**/*;tests/**/*" />
+    <None Remove="validation/**/*;tests/**/*" />
+  </ItemGroup>
+
+</Project>

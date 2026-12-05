@@ -1,0 +1,49 @@
+# .NET / Visual Studio build outputs
+bin/
+obj/
+*.user
+*.suo
+*.cache
+*.log
+*.log.*
+*.tmp
+*.temp
+*.bak
+*.backup
+*.old
+*.swp
+*.swo
+*~
+
+# IDE settings
+.vs/
+.vscode/
+.idea/
+.fleet/
+
+# Test and publish outputs
+TestResults/
+coverage/
+coverage.*
+*.coverage
+*.coveragexml
+*.trx
+*.sarif
+.sonarqube/
+.scannerwork/
+.sonarlint/
+publish/
+
+# Local configuration and credentials
+.env
+.env.*
+*.local.json
+secrets.json
+
+# Reproducible preview output (the ICO and vector source remain tracked)
+Assets/IMESignIconPreview.png
+
+# OS temporary files
+Thumbs.db
+Desktop.ini
+.DS_Store

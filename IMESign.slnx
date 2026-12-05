@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="IMESign.csproj" />
+  <Project Path="tests\IMESign.UnitTests\IMESign.UnitTests.csproj" />
+  <Project Path="validation\ImeProbe\ImeProbe.csproj" />
+  <Project Path="validation\IconGenerator\IconGenerator.csproj" />
+  <Project Path="validation\AssetsGenerator\AssetsGenerator.csproj" />
+</Solution>

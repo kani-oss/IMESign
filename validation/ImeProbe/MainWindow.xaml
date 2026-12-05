@@ -1,0 +1,16 @@
+<Window x:Class="ImeProbe.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="IMESign IME状態プローブ" Height="520" Width="920"
+        MinHeight="360" MinWidth="640">
+    <DockPanel Margin="12">
+        <TextBlock DockPanel.Dock="Top" Margin="0,0,0,10" TextWrapping="Wrap"
+                   Text="入力内容・ウィンドウタイトルは記録しません。IMM32と既定IME窓へのWM_IME_CONTROL/0x5を200ms間隔で試し、ログには500msごとに結果を記録します。0/1は生の戻り値でON/OFFとは解釈しません。" />
+        <TextBlock x:Name="LogPathText" DockPanel.Dock="Bottom" Margin="0,10,0,0" TextWrapping="Wrap" />
+        <TextBlock x:Name="CurrentStatus" DockPanel.Dock="Top" Margin="0,0,0,10"
+                   FontFamily="Consolas" TextWrapping="Wrap" />
+        <TextBox x:Name="History" IsReadOnly="True" AcceptsReturn="True"
+                 VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                 FontFamily="Consolas" FontSize="12" />
+    </DockPanel>
+</Window>
