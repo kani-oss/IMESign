@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,19 +19,19 @@ internal static class Program
     private const int ImageDebugDirectorySize = 28;
 
     /// <summary>発行元と出力先を受け取り、配布用コピーだけを加工して候補ZIPを作る。</summary>
-    /// <param name="args">発行フォルダーと新規作成するリリース候補フォルダー。</param>
+    /// <param name="args">発行フォルダー、新規作成する候補フォルダー、任意の軽量版指定。</param>
     /// <returns>成功時は0、不正な入力やI/O失敗時は1。</returns>
     private static int Main(string[] args)
     {
-        if (args.Length != 2)
+        if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] != "--lite"))
         {
-            Console.Error.WriteLine("使い方: Packaging <publish-directory> <new-release-directory>");
+            Console.Error.WriteLine("使い方: Packaging <publish-directory> <new-release-directory> [--lite]");
             return 1;
         }
 
         try
         {
-            var result = PrepareRelease(args[0], args[1]);
+            var result = PrepareRelease(args[0], args[1], args.Length == 3);
             Console.WriteLine($"DebugMetadata={result.DebugMetadata}");
             Console.WriteLine($"BundleBytesVerified={result.BundleBytesVerified}");
             Console.WriteLine($"PackageDirectory={result.PackageDirectory}");
@@ -49,8 +50,9 @@ internal static class Program
     /// <summary>発行済みEXEを一時領域へ複製し、デバッグ情報を除いてZIPへ格納する。</summary>
     /// <param name="publishDirectory">dotnet publishが作成したwin-x64出力先。</param>
     /// <param name="releaseDirectory">まだ存在しない最終候補フォルダー。</param>
+    /// <param name="lightweight">ランタイム非同梱版として名前付けする場合true。</param>
     /// <returns>検証用に表示する出力先とPE処理結果。</returns>
-    private static ReleaseResult PrepareRelease(string publishDirectory, string releaseDirectory)
+    private static ReleaseResult PrepareRelease(string publishDirectory, string releaseDirectory, bool lightweight)
     {
         var publishPath = Path.GetFullPath(publishDirectory);
         var outputPath = Path.GetFullPath(releaseDirectory);
@@ -66,7 +68,14 @@ internal static class Program
 
         // 元のpublish出力を保持するため、隣接する一時ディレクトリ内で全処理を完了してから移動する。
         var temporaryPath = outputPath + ".tmp-" + Guid.NewGuid().ToString("N");
-        var packageName = "IMESign-v1.0.0-win-x64";
+        // 実行ファイルの製品バージョンを使い、ZIP名と製品の表示版が食い違わないようにする。
+        var fileVersion = FileVersionInfo.GetVersionInfo(sourceExe).ProductVersion;
+        var versionText = fileVersion?.Split('+', 2)[0];
+        if (!Version.TryParse(versionText, out var parsedVersion) || parsedVersion.Build < 0)
+            throw new InvalidDataException("発行済み実行ファイルの製品バージョンを読み取れません。");
+        var releaseVersion = parsedVersion.ToString(3);
+        var packageSuffix = lightweight ? "-lite" : string.Empty;
+        var packageName = $"IMESign-v{releaseVersion}-win-x64{packageSuffix}";
         var temporaryPackage = Path.Combine(temporaryPath, packageName);
         var temporaryArchive = Path.Combine(temporaryPath, packageName + ".zip");
         try

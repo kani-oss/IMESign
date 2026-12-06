@@ -1,5 +1,6 @@
 ﻿using System.Runtime.InteropServices;
 using System.Windows;
+using System.Diagnostics;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
 using System.Windows.Controls;
@@ -24,6 +25,19 @@ internal sealed class IndicatorWindow : Window
     private readonly System.Windows.Controls.Image _image;
     private readonly System.Windows.Threading.DispatcherTimer _timer;
     private readonly bool _closeAfterHide;
+#if IMESIGN_ENABLE_DIAGNOSTICS
+    private long _activeDisplayId;
+    private long _activeSampleId;
+    private long _activeRequestedAt;
+    private long _hideTimerStartedTimestamp;
+    private long _hideTimerDisplayId;
+    private long _hideTimerSampleId;
+    private EventHandler? _renderHandler;
+    private bool _hasShownBefore;
+    private long _sourceInitializedTimestamp;
+    internal string? LastRenderTermination { get; private set; }
+    internal long ActiveRenderDisplayId => _activeDisplayId;
+#endif
 
     /// <summary>透過PNG描画面と自動非表示タイマーを用意する。</summary>
     /// <param name="closeAfterHide">プレビュー用窓で非表示後に閉じる場合true。</param>
@@ -50,16 +64,28 @@ internal sealed class IndicatorWindow : Window
     /// <param name="state">画像を決める既知のIME状態。</param>
     /// <param name="settings">サイズ、表示時間、カスタム画像の設定。</param>
     /// <param name="origin">診断用の固定ラベル。個人情報は含めない。</param>
-    public void ShowState(ImeState state, AppSettings settings, string origin = "Unknown")
+    /// <param name="sampleId">親サンプル識別子。通常ビルドでは未使用。</param>
+    /// <param name="displayId">表示要求識別子。通常ビルドでは未使用。</param>
+    /// <param name="queuedTimestamp">Dispatcher投入時刻。直接呼び出し時は0。</param>
+    /// <param name="wasDispatched">この呼び出しがDispatcherキュー経由で到着した場合true。</param>
+    public void ShowState(ImeState state, AppSettings settings, string origin = "Unknown", long sampleId = 0, long displayId = 0, long queuedTimestamp = 0, bool wasDispatched = false)
     {
         var hasUiAccess = Dispatcher.CheckAccess();
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        var requestedAt = queuedTimestamp == 0 ? Stopwatch.GetTimestamp() : queuedTimestamp;
+#endif
         DiagnosticLog.Write("UI_DISPATCH", $"Origin={origin} HasAccess={hasUiAccess} Requested=true");
         if (!hasUiAccess)
         {
             try
             {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+                var dispatcherQueuedAt = Stopwatch.GetTimestamp();
+#else
+                const long dispatcherQueuedAt = 0;
+#endif
                 var operation = Dispatcher.BeginInvoke(DispatcherPriority.Normal,
-                    new Action(() => ShowState(state, settings, origin)));
+                    new Action(() => ShowState(state, settings, origin, sampleId, displayId, dispatcherQueuedAt, true)));
                 _ = operation.Task.ContinueWith(task =>
                 {
                     if (task.IsFaulted && task.Exception is { } exception)
@@ -75,21 +101,68 @@ internal sealed class IndicatorWindow : Window
 
         if (state is not (ImeState.On or ImeState.Off))
         {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            EndRenderNotification(displayId, "DisplayInvalidated");
+#endif
             DiagnosticLog.Write("POPUP_SUPPRESSED", $"Origin={origin} Reason=InvalidImeState State={state}");
             return;
         }
 
         try
         {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            StartRenderNotification(sampleId, displayId, requestedAt);
+            var uiStarted = Stopwatch.GetTimestamp();
+            if (wasDispatched)
+                DiagnosticLog.WriteMetric("DISPATCHER_QUEUE_WAIT", 0, sampleId, 0, displayId,
+                    requestedAt, uiStarted, "Destination=IndicatorWindow Priority=Normal");
+            else
+                DiagnosticLog.WriteMetric("UI_DIRECT_ENTRY", 0, sampleId, 0, displayId,
+                    requestedAt, uiStarted, "DispatcherQueueWait=NotApplicable");
+#endif
             DiagnosticLog.Write("POPUP_CALL", $"Origin={origin} State={state} Size={settings.Size} DurationSeconds={settings.DurationSeconds}");
             Width = Height = settings.Size;
             Opacity = 1;
-            _image.Source = ImeImageProvider.Load(state, state == ImeState.On ? settings.OnImagePath : settings.OffImagePath);
+            _image.Source = ImeImageProvider.Load(state, state == ImeState.On ? settings.OnImagePath : settings.OffImagePath, sampleId, displayId);
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            var showStarted = Stopwatch.GetTimestamp();
+            var alreadyVisible = IsVisible;
+            if (!alreadyVisible) Show();
+            var showCompleted = Stopwatch.GetTimestamp();
+            var firstShow = !_hasShownBefore;
+            _hasShownBefore = true;
+            var sourceInitMs = firstShow && _sourceInitializedTimestamp > showStarted
+                ? Stopwatch.GetElapsedTime(showStarted, _sourceInitializedTimestamp).TotalMilliseconds : 0;
+            DiagnosticLog.WriteMetric("POPUP_SHOW", 0, sampleId, 0, displayId,
+                showStarted, showCompleted, string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"Outcome={(alreadyVisible ? "UpdatedVisibleWindow" : "Shown")} FirstEver={firstShow} SourceInitialized={_sourceInitializedTimestamp != 0} SourceInitializedBeforeShow={_sourceInitializedTimestamp != 0 && _sourceInitializedTimestamp <= showStarted} SourceInitRelativeMs={sourceInitMs:F3}"));
+#else
             if (!IsVisible) Show();
+#endif
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            var positionStarted = Stopwatch.GetTimestamp();
+#else
+            const long positionStarted = 0;
+#endif
             var position = PositionNearCursor();
+            DiagnosticLog.WriteMetric("POPUP_POSITION", 0, sampleId, 0, displayId,
+                positionStarted, Stopwatch.GetTimestamp(), $"Result={position.Result}");
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            var timerUpdateStarted = Stopwatch.GetTimestamp();
+            var timerWasActive = _timer.IsEnabled;
+#endif
             _timer.Stop();
             _timer.Interval = TimeSpan.FromSeconds(settings.DurationSeconds);
             _timer.Start();
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            var timerStarted = Stopwatch.GetTimestamp();
+            _hideTimerStartedTimestamp = timerStarted;
+            _hideTimerDisplayId = displayId;
+            _hideTimerSampleId = sampleId;
+            DiagnosticLog.WriteMetric(timerWasActive ? "POPUP_TIMER_RESET" : "POPUP_TIMER_STARTED",
+                0, sampleId, 0, displayId, timerUpdateStarted, timerStarted,
+                $"DurationSeconds={settings.DurationSeconds} WasActive={timerWasActive} IsActive={_timer.IsEnabled}");
+#endif
             DiagnosticLog.Write("POPUP_VISIBLE",
                 $"Origin={origin} PositionResult={position.Result} X={position.X} Y={position.Y} " +
                 $"Left={Left:0.##} Top={Top:0.##} Width={Width:0.##} Height={Height:0.##} " +
@@ -101,6 +174,9 @@ internal sealed class IndicatorWindow : Window
         }
         catch (Exception ex)
         {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            EndRenderNotification(displayId, "DisplayException");
+#endif
             DiagnosticLog.WriteException("POPUP_EXCEPTION", ex);
         }
     }
@@ -109,13 +185,28 @@ internal sealed class IndicatorWindow : Window
     protected override void OnSourceInitialized(EventArgs e)
     {
         base.OnSourceInitialized(e);
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        _sourceInitializedTimestamp = Stopwatch.GetTimestamp();
+        DiagnosticLog.WriteMetric("POPUP_SOURCE_INITIALIZED", 0, _activeSampleId, 0, _activeDisplayId,
+            _activeRequestedAt, _sourceInitializedTimestamp, "Meaning=HwndCreatedNotPresented");
+#endif
         ApplyClickThroughStyles();
     }
 
     /// <summary>閉じた窓のDispatcherTimer購読を外し、タイマーを止める。</summary>
     protected override void OnClosed(EventArgs e)
     {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        var timerStoppedAt = Stopwatch.GetTimestamp();
+        var timerWasActive = _timer.IsEnabled;
+#endif
         _timer.Stop();
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        DiagnosticLog.WriteMetric("POPUP_TIMER_STOPPED", 0, _hideTimerSampleId, 0,
+            _hideTimerDisplayId, _hideTimerStartedTimestamp, timerStoppedAt,
+            $"Reason=WindowClosed WasActive={timerWasActive}");
+        EndRenderNotification(_activeDisplayId, "Closed");
+#endif
         DiagnosticLog.Write("POPUP_CLOSED", $"Visibility={Visibility} IsVisible={IsVisible}");
         base.OnClosed(e);
     }
@@ -123,11 +214,83 @@ internal sealed class IndicatorWindow : Window
     /// <summary>指定時間後に非表示化し、プレビュー窓なら閉じる。</summary>
     private void OnHideTimer(object? sender, EventArgs e)
     {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        var timerFiredAt = Stopwatch.GetTimestamp();
+        var timerStartedAt = _hideTimerStartedTimestamp;
+        var timerDisplayId = _hideTimerDisplayId;
+        var timerSampleId = _hideTimerSampleId;
+#endif
         _timer.Stop();
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        EndRenderNotification(_activeDisplayId, "Timeout");
+        DiagnosticLog.WriteMetric("POPUP_TIMER_FIRED", 0, timerSampleId, 0,
+            timerDisplayId, timerStartedAt, timerFiredAt,
+            $"Reason=Timeout DurationMs={_timer.Interval.TotalMilliseconds:F0}");
+#endif
         Hide();
         DiagnosticLog.Write("POPUP_HIDDEN", $"Reason=Timeout Visibility={Visibility} IsVisible={IsVisible}");
         if (_closeAfterHide) Close();
     }
+
+#if IMESIGN_ENABLE_DIAGNOSTICS
+    /// <summary>一回限りの描画通知を開始し、前要求が残っていれば置換として解除する。</summary>
+    /// <param name="sampleId">親サンプルID。</param>
+    /// <param name="displayId">表示要求ID。</param>
+    /// <param name="requestedAt">表示要求またはDispatcher投入時刻。</param>
+    internal void StartRenderNotification(long sampleId, long displayId, long requestedAt)
+    {
+        EndRenderNotification(_activeDisplayId, "Replaced");
+        _activeDisplayId = displayId;
+        _activeSampleId = sampleId;
+        _activeRequestedAt = requestedAt;
+        EventHandler handler = (sender, args) => OnRendering(displayId, sampleId, requestedAt, sender, args);
+        _renderHandler = handler;
+        System.Windows.Media.CompositionTarget.Rendering += handler;
+    }
+
+    /// <summary>診断用の一回限りイベント購読が残っているか返す。</summary>
+    internal bool IsRenderNotificationSubscribed => _renderHandler is not null;
+
+    /// <summary>現在の計測に属する描画通知だけを処理し、古い通知から新要求を保護する。</summary>
+    /// <param name="displayId">イベント購読時に捕捉した表示要求ID。</param>
+    /// <param name="sampleId">イベント購読時に捕捉した親サンプルID。</param>
+    /// <param name="requestedAt">表示要求の開始単調時刻。</param>
+    /// <param name="sender">CompositionTargetのイベント元。</param>
+    /// <param name="e">WPF描画通知情報。</param>
+    private void OnRendering(long displayId, long sampleId, long requestedAt, object? sender, EventArgs e)
+    {
+        _ = sender;
+        _ = e;
+        var notified = Stopwatch.GetTimestamp();
+        if (!EndRenderNotification(displayId, "RenderingNotified", true)) return;
+        DiagnosticLog.WriteMetric("WPF_RENDERING_NOTIFIED", 0, sampleId, 0,
+            displayId, requestedAt, notified,
+            "Meaning=RenderingCallbackNotPhysicalPresentation");
+    }
+
+    /// <summary>指定DisplayIdの計測だけを終了し、購読解除と通知有無・理由を記録する。</summary>
+    /// <param name="displayId">終了対象の表示要求ID。</param>
+    /// <param name="reason">描画通知、置換、非表示、期限切れ、例外、終了等の固定理由。</param>
+    /// <param name="notified">CompositionTarget.Renderingを取得した場合true。</param>
+    /// <returns>対象計測を終了した場合true。古いIDなら何も変更せずfalse。</returns>
+    internal bool EndRenderNotification(long displayId, string reason, bool notified = false)
+    {
+        var handler = _renderHandler;
+        if (handler is null || _activeDisplayId != displayId) return false;
+        System.Windows.Media.CompositionTarget.Rendering -= handler;
+        _renderHandler = null;
+        var termination = $"DisplayId={displayId} Notified={notified} Reason={reason}";
+        LastRenderTermination = termination;
+        DiagnosticLog.Write("WPF_RENDERING_END", termination);
+        return true;
+    }
+
+    /// <summary>アプリ終了時にCompositionTargetの静的イベント購読を解除する。</summary>
+    internal void StopDiagnostics()
+    {
+        EndRenderNotification(_activeDisplayId, "ApplicationExit");
+    }
+#endif
 
     /// <summary>USER32拡張スタイルでクリック透過・非アクティブを設定する。</summary>
     /// <remarks>HWND作成後に設定し、画像表示中も入力フォーカスを前面アプリに残す。</remarks>

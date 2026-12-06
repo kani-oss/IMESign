@@ -1,4 +1,6 @@
 using IMESign;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
@@ -68,6 +70,29 @@ internal static class Program
             ("non-input focus and unknown IME state never request a popup", PopupPolicySuppressesNonInputActions),
             ("taskbar and transient menu surfaces cannot trigger window-change popups", TaskbarActivationIsSuppressed),
             ("diagnostic log continues after bounded rotation", DiagnosticLogRotatesAndContinues),
+            ("diagnostic queue is bounded and never waits when full", DiagnosticQueueIsBounded),
+            ("diagnostic timing uses monotonic stopwatch ticks", DiagnosticTimingUsesStopwatch),
+            ("diagnostic file failures are isolated from monitoring", DiagnosticFileFailureIsIsolated),
+            ("event and UIA evaluations respect a shared 50ms rate limit", ExtraEvaluationRateLimitIsShared),
+            ("fast IME polling pauses at defined thresholds and resumes by reason", FastImePauseAndResumeRules),
+            ("fast IME state transitions synchronize both baselines only after safety validation", FastImeStateSynchronizesBaselines),
+            ("distinct UIA results reevaluate once without tying to request count", DistinctUiaResultsAreReevaluated),
+            ("UIA follow-up cannot chain requests and fast polling needs a fresh confirmed target", FollowUpAndFastPollingAreGuarded),
+            ("Focused Unknown Focused keeps the confirmed focus and suppresses a duplicate popup", UnknownFocusDoesNotCreateTransition),
+            ("confirmed focus loss followed by input focus creates one transition", ConfirmedFocusLossAndRegainCreatesTransition),
+            ("a real input target change resets the previous focus state", InputTargetChangeCreatesTransition),
+            ("a WinEvent alone cannot repeat a popup for the same input element", WinEventNeedsConfirmedFocusChange),
+            ("Unknown suppresses IME display but preserves its baseline for revalidation", UnknownFocusPreservesImeChange),
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            ("RuntimeId comparison distinguishes changes from unavailable values", RuntimeIdComparisonIsTriState),
+            ("diagnostic RuntimeId status does not alter UIA reevaluation", RuntimeIdStatusDoesNotAffectEvaluation),
+            ("window relation diagnostics keep unknown distinct from mismatch", DiagnosticWindowRelationsDistinguishUnknown),
+            ("later periodic suppression preserves the accepted render measurement", LaterSuppressionPreservesRenderMeasurement),
+            ("replacement ends the previous render measurement", RenderReplacementEndsPreviousMeasurement),
+            ("stale render notification cannot complete a newer request", StaleRenderNotificationCannotCompleteNewRequest),
+            ("render measurement end records missing notification reason", RenderEndRecordsMissingNotificationReason),
+            ("event batches preserve first and last timestamps for sample latency", EventBatchPreservesBounds),
+#endif
             ("text input focus and IME transitions still request a popup", PopupPolicyKeepsRequiredInputTriggers),
             ("IME popup content is the PNG image without a backplate", PopupUsesRawImageContent)
         };
@@ -222,7 +247,7 @@ internal static class Program
     private static void AboutWindowShowsVersionAndConstraints()
     {
         var window = new AboutWindow();
-        Equal("1.0.0", typeof(App).Assembly.GetName().Version?.ToString(3));
+        Equal("1.0.1", typeof(App).Assembly.GetName().Version?.ToString(3));
         var text = FindText((DependencyObject)window.Content!);
         True(text.Contains("動作しない、または動作がおかしいアプリケーションがある可能性があります", StringComparison.Ordinal), "application compatibility constraints should be explained");
         True(text.Contains("未検証", StringComparison.Ordinal), "unverified Office support should be labeled");
@@ -926,6 +951,427 @@ internal static class Program
         }
         finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
     }
+
+    /// <summary>診断キューが定数上限を守り、満杯時に呼び出し元を待たせない。</summary>
+    private static void DiagnosticQueueIsBounded()
+    {
+        Equal(1024, DiagnosticLog.QueueCapacity);
+        Equal(4096, DiagnosticLog.MaximumLineCharacters);
+        Equal(2 * 1024 * 1024L, DiagnosticLog.MaximumBytes);
+        Equal(1, DiagnosticLog.MaximumGenerations);
+        Equal(8L * 1024 * 1024, DiagnosticLog.MaximumQueuedCharacterBytes);
+        Equal(4L * 1024 * 1024, DiagnosticLog.MaximumTotalFileBytes);
+        Equal(500, DiagnosticLog.ShutdownDrainMilliseconds);
+        using var queue = new BlockingCollection<string>(1);
+        True(DiagnosticLog.TryEnqueue(queue, "first"), "first item should fit");
+        var started = Stopwatch.GetTimestamp();
+        True(!DiagnosticLog.TryEnqueue(queue, "second"), "full queue must drop instead of blocking");
+        True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(1), "full queue should return promptly");
+    }
+
+    /// <summary>経過時間計測に壁時計でなくStopwatchの単調時計を利用する。</summary>
+    /// <summary>WinEventとUIA追加評価が同じ50ms上限を使うことを境界値で確認する。</summary>
+    private static void ExtraEvaluationRateLimitIsShared()
+    {
+        var start = Stopwatch.GetTimestamp();
+        var early = start + Stopwatch.Frequency / 100;
+        var due = start + Stopwatch.Frequency / 20;
+        True(!ImeSchedulingPolicy.IsExtraEvaluationDue(start, early), "25ms must be coalesced");
+        True(ImeSchedulingPolicy.IsExtraEvaluationDue(start, due), "50ms must be eligible");
+        True(ImeSchedulingPolicy.IsExtraEvaluationDue(0, early), "first event is evaluated immediately");
+        var lastEvent = start + Stopwatch.Frequency / 100;
+        Equal(TimeSpan.FromMilliseconds(40), ImeSchedulingPolicy.RemainingExtraEvaluationDelay(start, lastEvent));
+    }
+
+    /// <summary>短周期照会の遅延・失敗閾値と停止理由別の再開条件を確認する。</summary>
+    private static void FastImePauseAndResumeRules()
+    {
+        True(!ImeSchedulingPolicy.ShouldPauseForSlowQueries(1), "one slow query is tolerated");
+        True(ImeSchedulingPolicy.ShouldPauseForSlowQueries(2), "two slow queries pause polling");
+        True(!ImeSchedulingPolicy.ShouldPauseForFailures(2), "two failures are tolerated");
+        True(ImeSchedulingPolicy.ShouldPauseForFailures(3), "three consecutive failures pause polling");
+        True(!ImeSchedulingPolicy.MayResume(FastImePollingPauseReason.SlowQueries, 4, 4, true, true),
+            "a full sample in the same generation cannot immediately resume after slow queries");
+        True(ImeSchedulingPolicy.MayResume(FastImePollingPauseReason.SlowQueries, 4, 5, true, true),
+            "a new generation can resume after full confirmation");
+        True(!ImeSchedulingPolicy.MayResume(FastImePollingPauseReason.TargetNotConfirmed, 4, 4, false, true),
+            "target drift requires a confirming full sample");
+        True(ImeSchedulingPolicy.MayResume(FastImePollingPauseReason.ConsecutiveFailures, 4, 4, true, true),
+            "a successful full sample can resume after query failures");
+        True(!ImeSchedulingPolicy.MayResume(FastImePollingPauseReason.Shutdown, 4, 5, true, true),
+            "shutdown never resumes");
+    }
+
+    /// <summary>安全確認済みのOn/Off変化だけを両基準値へ反映し、総合サンプルの重複表示を防ぐ。</summary>
+    private static void FastImeStateSynchronizesBaselines()
+    {
+        var target = new IntPtr(101);
+        const long generation = 12;
+        var fast = ImeState.Off;
+        var shared = ImeState.Off;
+        True(ImeSchedulingPolicy.TryCommitFastImeState(true, ImeState.On, target, target,
+            generation, generation, ref fast, ref shared, out var changed),
+            "a confirmed fast-poll transition should commit");
+        True(changed, "Off to On is a transition");
+        Equal(ImeState.On, fast);
+        Equal(ImeState.On, shared);
+        var aggregateSettings = new AppSettings
+        {
+            ShowOnImeChange = true,
+            ShowOnTextFocus = false,
+            ShowOnWindowChange = false
+        };
+        var nextAggregate = PopupTriggerPolicy.Evaluate(aggregateSettings, true, true, true,
+            ImeState.On, shared != ImeState.On, false, false);
+        True(!nextAggregate.ShouldShow,
+            "the next aggregate sample sees no state transition and cannot request a duplicate popup");
+
+        True(ImeSchedulingPolicy.TryCommitFastImeState(true, ImeState.Off, target, target,
+            generation, generation, ref fast, ref shared, out changed),
+            "the reverse confirmed transition should also commit");
+        True(changed, "On to Off is a transition");
+        Equal(ImeState.Off, fast);
+        Equal(ImeState.Off, shared);
+
+        var settings = new AppSettings
+        {
+            ShowOnImeChange = false,
+            ShowOnTextFocus = false,
+            ShowOnWindowChange = false
+        };
+        True(ImeSchedulingPolicy.TryCommitFastImeState(true, ImeState.On, target, target,
+            generation, generation, ref fast, ref shared, out changed) && changed,
+            "known state is committed independently from display preferences");
+        var suppressed = PopupTriggerPolicy.Evaluate(settings, true, true, true,
+            ImeState.On, changed, false, false);
+        True(!suppressed.ShouldShow, "disabled IME-change display remains suppressed");
+        Equal(ImeState.On, fast);
+        Equal(ImeState.On, shared);
+        True(ImeSchedulingPolicy.TryCommitFastImeState(true, ImeState.On, target, target,
+            generation, generation, ref fast, ref shared, out changed) && !changed,
+            "the following aggregate observation must not repeat a suppressed transition");
+
+        AssertFastImeCommitRejected(ImeState.Unknown, true, target, target, generation, generation,
+            "Unknown must not update either baseline");
+        AssertFastImeCommitRejected(ImeState.Off, false, target, target, generation, generation,
+            "failed safety validation must not update either baseline");
+        AssertFastImeCommitRejected(ImeState.Off, true, target, new IntPtr(102), generation, generation,
+            "a changed target must not update either baseline");
+        AssertFastImeCommitRejected(ImeState.Off, true, IntPtr.Zero, IntPtr.Zero, generation, generation,
+            "a missing target must not update either baseline");
+        AssertFastImeCommitRejected(ImeState.Off, true, target, target, generation, generation + 1,
+            "a changed generation must not update either baseline");
+    }
+
+    /// <summary>無効な短周期照会結果・対象・世代では両基準値が不変であることを確認する。</summary>
+    private static void AssertFastImeCommitRejected(ImeState state, bool safetyPassed,
+        IntPtr queriedTarget, IntPtr currentTarget, long queriedGeneration, long currentGeneration,
+        string message)
+    {
+        var fast = ImeState.On;
+        var shared = ImeState.On;
+        True(!ImeSchedulingPolicy.TryCommitFastImeState(safetyPassed, state, queriedTarget,
+            currentTarget, queriedGeneration, currentGeneration, ref fast, ref shared, out var changed), message);
+        True(!changed, $"{message}: rejected result must not report a transition");
+        True(fast == ImeState.On, $"{message}: fast baseline must remain unchanged");
+        True(shared == ImeState.On, $"{message}: shared baseline must remain unchanged");
+    }
+
+    /// <summary>同一世代の同一UIA結果を抑止し、後続の意味ある変更だけを評価する。</summary>
+    private static void DistinctUiaResultsAreReevaluated()
+    {
+        var first = new AutomationFocusElement(true, new IntPtr(10), "Test", "Edit",
+            FocusControlKind.Edit, true, false, false, null, true);
+        var same = first with { Source = "Test" };
+        var changed = first with { Window = new IntPtr(11) };
+        True(!ImeSchedulingPolicy.IsNewUiaResult(7, same, 7, first), "same semantic snapshot is suppressed");
+        True(ImeSchedulingPolicy.IsNewUiaResult(7, changed, 7, first), "later changed snapshot is reevaluated");
+        True(ImeSchedulingPolicy.IsNewUiaResult(8, first, 7, first), "a new generation is reevaluated");
+    }
+
+    /// <summary>UIA結果起点の要求連鎖を防ぎ、短周期IME照会の入口条件を確認する。</summary>
+    private static void FollowUpAndFastPollingAreGuarded()
+    {
+        True(!ImeSchedulingPolicy.ShouldRequestUia(ImeEvaluationTrigger.UiaResult, true,
+            3, new IntPtr(2), new IntPtr(3), 2, new IntPtr(1), new IntPtr(3), true, true),
+            "UIA follow-up must never request UIA again");
+        True(ImeSchedulingPolicy.ShouldRequestUia(ImeEvaluationTrigger.WinEvent, true,
+            3, new IntPtr(2), new IntPtr(3), 2, new IntPtr(1), new IntPtr(3), false, false),
+            "a changed generation and root need fresh UIA data");
+        True(ImeSchedulingPolicy.CanStartFastImePolling(true, true, true, true, true, true, true, true),
+            "all confirmed conditions permit lightweight polling");
+        True(!ImeSchedulingPolicy.CanStartFastImePolling(true, false, true, true, true, true, true, true),
+            "unknown IME state cannot start lightweight polling");
+        True(!ImeSchedulingPolicy.CanStartFastImePolling(true, true, true, true, true, false, true, true),
+            "expired UIA data cannot start lightweight polling");
+        True(!ImeSchedulingPolicy.CanStartFastImePolling(true, true, true, false, true, true, true, true),
+            "missing target cannot start lightweight polling");
+    }
+
+    /// <summary>単調時刻で経過時間を測り、壁時計変更の影響を受けないことを確認する。</summary>
+    /// <summary>UIA期限切れのUnknownが同一対象の確定Focused状態を壊さない。</summary>
+    private static void UnknownFocusDoesNotCreateTransition()
+    {
+        var tracker = new InputFocusStateTracker();
+        var context = new InputFocusContext(1, new IntPtr(20), new IntPtr(21), new IntPtr(22));
+        var edit = SampleAutomationElement();
+        var now = Stopwatch.GetTimestamp();
+        True(tracker.Observe(InputFocusStatus.Focused, context, false, true, edit, now).Transition,
+            "initially confirmed input context can display once");
+        var unknown = tracker.Observe(InputFocusStatus.Unknown, context, false, false,
+            AutomationFocusElement.Unavailable("Expired"), now + 1);
+        True(!unknown.Transition, "Unknown must suppress display");
+        True(unknown.Confirmed == InputFocusStatus.Focused,
+            "Unknown must not overwrite the prior confirmed focus state");
+        var fallback = tracker.Observe(InputFocusStatus.Unknown,
+            context with { Target = new IntPtr(99), TargetConfirmed = false }, false, false,
+            AutomationFocusElement.Unavailable("Expired"), now + 2);
+        True(!fallback.ContextChanged,
+            "an unconfirmed fallback target during UIA expiry must not replace the confirmed target");
+        var restored = tracker.Observe(InputFocusStatus.Focused, context, false, true, edit, now + 3);
+        True(!restored.Transition, "the same UIA element returning after expiry is not a new focus entry");
+        Equal(InputFocusStatus.Focused, restored.PreviousConfirmed);
+        True(!ImeSchedulingPolicy.CanStartFastImePolling(true, true,
+                fallback.Observed == InputFocusStatus.Focused, true, true, true, true, true),
+            "Unknown must not satisfy the 100ms polling eligibility check");
+    }
+
+    /// <summary>確定したフォーカス喪失後の入力復帰は新しい遷移として一度だけ扱う。</summary>
+    private static void ConfirmedFocusLossAndRegainCreatesTransition()
+    {
+        var tracker = new InputFocusStateTracker();
+        var context = new InputFocusContext(4, new IntPtr(30), new IntPtr(31), new IntPtr(32));
+        var now = Stopwatch.GetTimestamp();
+        var nonText = SampleAutomationElement() with
+        {
+            ControlType = "ControlType.Button",
+            ControlKind = FocusControlKind.NonTextControl
+        };
+        Equal(InputFocusStatus.NotFocused,
+            tracker.Observe(InputFocusStatus.NotFocused, context, false, true, nonText, now).Confirmed);
+        var regained = tracker.Observe(InputFocusStatus.Focused, context, false, true,
+            SampleAutomationElement(), now + 1);
+        True(regained.Transition, "a confirmed loss followed by Focused is a real entry");
+        Equal(InputFocusTransitionReason.ConfirmedFocusRegained, regained.Reason);
+    }
+
+    /// <summary>前面・GUIフォーカス・入力対象の実変化では以前の確定状態を引き継がない。</summary>
+    private static void InputTargetChangeCreatesTransition()
+    {
+        var tracker = new InputFocusStateTracker();
+        var now = Stopwatch.GetTimestamp();
+        var first = new InputFocusContext(1, new IntPtr(40), new IntPtr(41), new IntPtr(42));
+        tracker.Observe(InputFocusStatus.Focused, first, false, true, SampleAutomationElement(), now);
+        var next = first with
+        {
+            Target = new IntPtr(43),
+            GuiFocus = new IntPtr(44),
+            ForegroundWindow = new IntPtr(45)
+        };
+        var changed = tracker.Observe(InputFocusStatus.Focused, next, false, true,
+            SampleAutomationElement() with { Window = new IntPtr(2) }, now + 1);
+        True(changed.ContextChanged, "a real target or GUI focus change starts a new context");
+        True(changed.Transition, "a validated input field in a new context can display");
+        Equal(InputFocusTransitionReason.ConfirmedContextChanged, changed.Reason);
+    }
+
+    /// <summary>WinEventだけでは再表示せず、同一HWND内の新しいUIA入力要素は確認後に利用する。</summary>
+    private static void WinEventNeedsConfirmedFocusChange()
+    {
+        var now = Stopwatch.GetTimestamp();
+        var context = new InputFocusContext(1, new IntPtr(50), new IntPtr(51), new IntPtr(52));
+        var edit = SampleAutomationElement();
+        var sameElementTracker = new InputFocusStateTracker();
+        sameElementTracker.Observe(InputFocusStatus.Focused, context, false, true, edit, now);
+        var eventOnly = sameElementTracker.Observe(InputFocusStatus.Focused,
+            context with { Generation = 2 }, true, true, edit, now + 1);
+        True(!eventOnly.Transition, "a WinEvent with unchanged confirmed UIA focus is insufficient");
+
+        var changedElementTracker = new InputFocusStateTracker();
+        changedElementTracker.Observe(InputFocusStatus.Focused, context, false, true, edit, now);
+        var eventPending = changedElementTracker.Observe(InputFocusStatus.Unknown,
+            context with { Generation = 2 }, true, false,
+            AutomationFocusElement.Unavailable("AwaitingCurrentGeneration"), now + 2);
+        True(!eventPending.Transition, "event arrival before a fresh UIA result remains suppressed");
+        var newInput = edit with
+        {
+            ControlType = "ControlType.ComboBox",
+            ControlKind = FocusControlKind.ComboBox,
+            HasValuePattern = true,
+            ValueIsReadOnly = false
+        };
+        var confirmedMove = changedElementTracker.Observe(InputFocusStatus.Focused,
+            context with { Generation = 2 }, false, true, newInput, now + 3);
+        True(confirmedMove.Transition, "a fresh changed input element validates the focus event");
+        Equal(InputFocusTransitionReason.FocusEventAndUiaElementChanged, confirmedMove.Reason);
+    }
+
+    /// <summary>Unknown中はIME表示を抑止しつつ、状態変化を再検証後に評価できるようにする。</summary>
+    private static void UnknownFocusPreservesImeChange()
+    {
+        var settings = new AppSettings
+        {
+            ShowOnImeChange = true,
+            ShowOnTextFocus = false,
+            ShowOnWindowChange = false
+        };
+        var baseline = ImeState.Off;
+        var current = ImeState.On;
+        True(!ImeSchedulingPolicy.MayCommitImeBaseline(InputFocusStatus.Unknown),
+            "Unknown must not consume the last confirmed IME baseline");
+        var changedWhileUnknown = current != baseline;
+        var suppressed = PopupTriggerPolicy.Evaluate(settings, true, false, true,
+            current, changedWhileUnknown, false, false);
+        True(!suppressed.ShouldShow, "Unknown focus still suppresses display");
+        True(baseline == ImeState.Off, "the shared baseline remains stable during Unknown");
+
+        True(ImeSchedulingPolicy.MayCommitImeBaseline(InputFocusStatus.Focused),
+            "a later confirmed focus may commit the baseline");
+        var resumed = PopupTriggerPolicy.Evaluate(settings, true, true, true,
+            current, current != baseline, false, false);
+        True(resumed.ShouldShow && resumed.ImeChange,
+            "a state change observed during Unknown remains available after focus is confirmed");
+    }
+
+    private static void DiagnosticTimingUsesStopwatch()
+    {
+        var started = Stopwatch.GetTimestamp();
+        Thread.SpinWait(1000);
+        var ended = Stopwatch.GetTimestamp();
+        True(ended >= started, "monotonic timestamp should not move backwards");
+        True(Stopwatch.GetElapsedTime(started, ended) >= TimeSpan.Zero, "elapsed time should be non-negative");
+    }
+
+    /// <summary>不正なログパスが失敗結果になり、呼び出し側へ例外を漏らさない。</summary>
+    private static void DiagnosticFileFailureIsIsolated()
+    {
+        True(!DiagnosticLog.TryAppendSafely("bad\0diagnostics.log", "line\n", 128),
+            "an invalid file path should be reported as a contained failure");
+    }
+
+#if IMESIGN_ENABLE_DIAGNOSTICS
+    /// <summary>描画購読を置換・抑止・終了したとき静的イベントから解除する。</summary>
+    /// <summary>RuntimeIdが変化・一致・未取得の各状態を混同しないことを確認する。</summary>
+    private static void RuntimeIdComparisonIsTriState()
+    {
+        var baseline = AutomationRuntimeIdPolicy.Compare(null, [11, 21]);
+        Equal(AutomationRuntimeIdComparison.Baseline, baseline.Status);
+        var same = AutomationRuntimeIdPolicy.Compare(baseline.Next, [11, 21]);
+        Equal(AutomationRuntimeIdComparison.Unchanged, same.Status);
+        var changed = AutomationRuntimeIdPolicy.Compare(same.Next, [11, 22]);
+        Equal(AutomationRuntimeIdComparison.Changed, changed.Status);
+        var unavailable = AutomationRuntimeIdPolicy.Compare(changed.Next, null);
+        Equal(AutomationRuntimeIdComparison.Unavailable, unavailable.Status);
+        Equal<int[]?>(null, unavailable.Next);
+        var oversized = AutomationRuntimeIdPolicy.Compare(changed.Next,
+            Enumerable.Range(0, AutomationRuntimeIdPolicy.MaximumComponents + 1).ToArray());
+        Equal(AutomationRuntimeIdComparison.Unavailable, oversized.Status);
+        Equal<int[]?>(null, oversized.Next);
+    }
+
+    /// <summary>診断メタデータの差だけでUIA再評価要求が増えないことを確認する。</summary>
+    private static void RuntimeIdStatusDoesNotAffectEvaluation()
+    {
+        var first = new AutomationFocusElement(true, new IntPtr(10), "Test", "Edit",
+            FocusControlKind.Edit, true, false, false, null, true)
+        { RuntimeIdComparison = AutomationRuntimeIdComparison.Baseline };
+        var sameElement = first with { RuntimeIdComparison = AutomationRuntimeIdComparison.Changed };
+        True(!ImeSchedulingPolicy.IsNewUiaResult(9, sameElement, 9, first),
+            "diagnostic-only RuntimeId status must not affect functional reevaluation");
+    }
+
+    /// <summary>HWND関係が判定不能な場合に、別Rootという不一致へ誤分類しないことを確認する。</summary>
+    private static void DiagnosticWindowRelationsDistinguishUnknown()
+    {
+        Equal(DiagnosticWindowRelation.Unknown,
+            DiagnosticWindowRelationPolicy.Classify(false, false, false, false, false));
+        Equal(DiagnosticWindowRelation.ParentChild,
+            DiagnosticWindowRelationPolicy.Classify(true, false, true, true, true));
+        Equal(DiagnosticWindowRelation.SameRootSeparateWindow,
+            DiagnosticWindowRelationPolicy.Classify(true, false, false, true, true));
+        Equal(DiagnosticWindowRelation.DifferentRoot,
+            DiagnosticWindowRelationPolicy.Classify(true, false, false, true, false));
+        Equal(DiagnosticWindowRelation.Unknown,
+            DiagnosticWindowRelationPolicy.Classify(true, false, false, false, false));
+    }
+
+    /// <summary>既存遷移条件と同じ優先順で、診断理由が入力状態・対象・WinEventを示す。</summary>
+
+    private static void LaterSuppressionPreservesRenderMeasurement()
+    {
+        var window = new IndicatorWindow();
+        var timestamp = Stopwatch.GetTimestamp();
+        window.StartRenderNotification(1, 1, timestamp);
+        True(window.IsRenderNotificationSubscribed, "accepted display should subscribe");
+        // 250ms後の別サンプルで表示抑止になっても、先行要求の計測を終了しない。
+        True(!window.EndRenderNotification(2, "DisplaySuppressed"), "unrelated suppressed ID must not cancel the active display");
+        True(window.IsRenderNotificationSubscribed, "render measurement should remain subscribed");
+        window.StopDiagnostics();
+        True(!window.IsRenderNotificationSubscribed, "shutdown should unsubscribe");
+        window.Close();
+    }
+
+    /// <summary>別の表示要求による置換で古いDisplayIdだけが終了することを確認する。</summary>
+    private static void RenderReplacementEndsPreviousMeasurement()
+    {
+        var window = new IndicatorWindow();
+        var timestamp = Stopwatch.GetTimestamp();
+        window.StartRenderNotification(1, 10, timestamp);
+        window.StartRenderNotification(2, 11, timestamp);
+        Equal("DisplayId=10 Notified=False Reason=Replaced", window.LastRenderTermination);
+        Equal(11L, window.ActiveRenderDisplayId);
+        True(window.IsRenderNotificationSubscribed, "new request should retain its subscription");
+        window.StopDiagnostics();
+        window.Close();
+    }
+
+    /// <summary>古いイベントデリゲートが新しい表示要求へ通知を誤帰属しないことを確認する。</summary>
+    private static void StaleRenderNotificationCannotCompleteNewRequest()
+    {
+        var window = new IndicatorWindow();
+        var timestamp = Stopwatch.GetTimestamp();
+        window.StartRenderNotification(1, 20, timestamp);
+        var field = typeof(IndicatorWindow).GetField("_renderHandler", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var staleHandler = (EventHandler)field.GetValue(window)!;
+        window.StartRenderNotification(2, 21, timestamp);
+        staleHandler(window, EventArgs.Empty);
+        Equal(21L, window.ActiveRenderDisplayId);
+        True(window.IsRenderNotificationSubscribed, "stale callback must not detach the current request");
+        window.StopDiagnostics();
+        window.Close();
+    }
+
+    /// <summary>通知未取得時にDisplayIdと終了理由が記録されることを確認する。</summary>
+    private static void RenderEndRecordsMissingNotificationReason()
+    {
+        var window = new IndicatorWindow();
+        window.StartRenderNotification(3, 30, Stopwatch.GetTimestamp());
+        // Dispatcherが停止していた場合でも、再開後にタイマーTickが処理される経路を直接実行する。
+        var timerTick = typeof(IndicatorWindow).GetMethod("OnHideTimer", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        timerTick.Invoke(window, [null, EventArgs.Empty]);
+        Equal("DisplayId=30 Notified=False Reason=Timeout", window.LastRenderTermination);
+        True(!window.IsRenderNotificationSubscribed, "timeout should unsubscribe");
+        window.Close();
+    }
+
+    /// <summary>複数イベントをまとめても最初と最後のID・時刻・件数を保持する。</summary>
+    private static void EventBatchPreservesBounds()
+    {
+        long firstId = 0, firstTimestamp = 0, lastId = 0, lastTimestamp = 0;
+        var count = 0;
+        DiagnosticEventBatchPolicy.Add(ref firstId, ref firstTimestamp, ref lastId, ref lastTimestamp,
+            ref count, 10, 100);
+        DiagnosticEventBatchPolicy.Add(ref firstId, ref firstTimestamp, ref lastId, ref lastTimestamp,
+            ref count, 11, 200);
+        Equal(10L, firstId);
+        Equal(100L, firstTimestamp);
+        Equal(11L, lastId);
+        Equal(200L, lastTimestamp);
+        Equal(2, count);
+        Equal(150L, 250L - firstTimestamp);
+        Equal(50L, 250L - lastTimestamp);
+    }
+#endif
 
     /// <summary>入力欄フォーカス、IME切替、入力欄を伴う窓切替を維持する。</summary>
     private static void PopupPolicyKeepsRequiredInputTriggers()

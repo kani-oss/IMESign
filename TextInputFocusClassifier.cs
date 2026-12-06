@@ -3,6 +3,33 @@ namespace IMESign;
 /// <summary>UI AutomationとWindowsのキャレット情報を組み合わせ、実際に文字を入力できる状態か判定する。</summary>
 internal static class TextInputFocusClassifier
 {
+    /// <summary>既存の受入れ判定を保ちつつ、根拠不足を確定した否定から分離する。</summary>
+    /// <param name="automationAvailable">現世代・前面Rootの有効なUIA結果がある場合true。</param>
+    /// <param name="controlKind">UIA要素の既存分類。</param>
+    /// <param name="hasValuePattern">ValuePatternの有無。</param>
+    /// <param name="valueIsReadOnly">ValuePatternの読み取り専用状態。</param>
+    /// <param name="hasTextPattern">TextPatternの有無。</param>
+    /// <param name="textIsReadOnly">TextPatternの読み取り専用状態。</param>
+    /// <param name="isKeyboardFocusable">UIAが報告したキーボードフォーカス可否。</param>
+    /// <param name="hasCurrentCaret">現在のGUIスレッドにキャレットがある場合true。</param>
+    /// <param name="hasCurrentGuiFocus">現在のGUIスレッドに有効なGUIフォーカスがある場合true。</param>
+    /// <returns>入力可能、入力不可、根拠不足のいずれか。</returns>
+    public static InputFocusStatus Classify(bool automationAvailable, FocusControlKind controlKind,
+        bool hasValuePattern, bool? valueIsReadOnly, bool hasTextPattern, bool? textIsReadOnly,
+        bool isKeyboardFocusable, bool hasCurrentCaret, bool hasCurrentGuiFocus)
+    {
+        if (CanAcceptText(controlKind, hasValuePattern, valueIsReadOnly, hasTextPattern,
+                textIsReadOnly, isKeyboardFocusable, hasCurrentCaret, hasCurrentGuiFocus))
+            return InputFocusStatus.Focused;
+
+        // Unknown分類で現在のキャレットもない場合は否定根拠ではなく取得情報の不足。
+        if (controlKind == FocusControlKind.Unknown && !hasCurrentCaret)
+            return InputFocusStatus.Unknown;
+        if (!automationAvailable && !hasCurrentCaret)
+            return InputFocusStatus.Unknown;
+        return InputFocusStatus.NotFocused;
+    }
+
     /// <summary>現在フォーカス中の要素と現在キャレットから文字入力先かを判定する。</summary>
     /// <param name="controlKind">現在フォーカス中のUIA要素を分類した種類。</param>
     /// <param name="hasValuePattern">UIA要素がValuePatternを提供するか。</param>

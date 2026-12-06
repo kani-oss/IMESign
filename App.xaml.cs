@@ -248,7 +248,11 @@ public partial class App : WpfApplication, IDisposable
     protected override void OnExit(ExitEventArgs e)
     {
         DiagnosticLog.Write("APP_EXIT", "Shutdown=true");
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        _indicator?.StopDiagnostics();
+#endif
         Dispose();
+        DiagnosticLog.Shutdown();
         base.OnExit(e);
     }
 

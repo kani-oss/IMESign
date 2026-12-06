@@ -8,7 +8,7 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationIcon>Assets\IMESign.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <!-- 診断ログは通常のDebug/Releaseビルドでは出さず、開発者が明示した場合だけ有効にする。 -->
     <DefineConstants Condition="'$(IMESignEnableDiagnostics)' == 'true'">$(DefineConstants);IMESIGN_ENABLE_DIAGNOSTICS</DefineConstants>
   </PropertyGroup>

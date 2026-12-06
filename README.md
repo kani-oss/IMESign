@@ -1,8 +1,17 @@
-# IMESign
+# IMESign v1.0.1
 
 GitHubリポジトリ：[kani-oss/IMESign](https://github.com/kani-oss/IMESign)
 
-Windowsの文字入力で、Microsoft IMEが日本語入力（ON）か英数入力（OFF）かを画像で短時間表示する常駐アプリです。入力欄へのフォーカス、入力中のIME切替、IME状態を取得できるアプリへの切替を表示契機にできます。
+Windows 11の日本語入力で、IMEが日本語入力（ON）か英数入力（OFF）かを画像で短時間表示する常駐アプリです。入力欄へのフォーカス、IME状態の切替、前面ウィンドウの切替を表示契機にできます。
+
+## v1.0.1 配布版
+
+| 配布版 | ZIP | サイズ | SHA-256 | ランタイム |
+| --- | --- | ---: | --- | --- |
+| 通常版 | `IMESign-v1.0.1-win-x64.zip` | 75,874,695 bytes（約75.9MB） | `8E92792D582B299CCB0C3BA7C210BECF169E35C7F789FE54048E8167BB8B79CF` | .NET 10 Desktop Runtime同梱 |
+| 軽量版 | `IMESign-v1.0.1-win-x64-lite.zip` | 715,604 bytes（約716KB） | `57B3D7AE9C16A2DD413DB8216E80898EA6686BE67AFD83B68F2EABFC8C71721E` | .NET 10 Desktop Runtime（x64）の事前導入が必要 |
+
+入手したZIPは展開前にSHA-256を確認してください。
 
 ## 開発目的
 
@@ -15,19 +24,21 @@ IMEの状態表示が見えにくい場面で、入力中の状態を画面上�
 - ON/OFFそれぞれの標準画像、またはユーザー指定PNGの利用
 - Windowsサインイン時の自動起動設定
 - タスクトレイからの設定、表示機能の切替、終了
+- 入力欄への移動やIME状態の切替に素早く反応
+- 文字入力欄でない場面や状態が変わっていない場合の不要表示を抑制
 
 ## 対応環境と制約
 
 - 対応OS：Windows 11
-- 対応IME：Microsoft IME
+- 対象IME：Windows 11で利用できる日本語IME（実機確認した構成を基準）
 - 動作環境：Windows x64と.NET 10 Desktop Runtime。自己完結型で発行した場合は.NETランタイムの別途導入は不要です。
-- 一部のWindowsアプリケーションで動作を確認しています。汎用的なWindows APIとUI Automationを使用しますが、アプリケーションによってIME状態や入力欄の情報を取得できず、動作しない、または動作がおかしい場合があります。
-- Microsoft ExcelとWordは実機未検証です。
-- Version 1.0ではすべてのアプリケーションへの対応を保証しません。IME状態を取得できない場合は誤表示を避けるため表示しません。
+- 入力欄やIME状態の情報を取得できない場合、誤表示を避けるため画像を表示しないことがあります。
+- 同じウィンドウ内の入力欄によっては、移動を区別できず画像が表示されない場合があります。
+- Windows 11と日本語IMEを基準に検証しています。すべてのアプリケーションやIMEでの動作を保証するものではありません。
 
 ## 入手とインストール
 
-Windows x64向けの配布ZIPを任意のフォルダーへ展開し、`IMESign.exe`を起動してください。ソースから発行する場合は、下記の手順を使います。設定はユーザー単位のAppData配下に保存されます。
+Windows x64向けの配布ZIPを任意のフォルダーへ展開し、`IMESign.exe`を起動してください。設定はユーザー単位のAppData配下に保存されます。
 
 ## 起動・終了
 
@@ -53,68 +64,24 @@ IMESignは起動後タスクトレイに常駐し、メインウィンドウは�
 - ON/OFF画像にはPNGファイルを指定できます。未指定または読み込み失敗時は同梱画像を使います。
 - ユーザー画像は設定に保存されたファイルパスから読み込みます。画像ファイルを移動・削除すると標準画像に切り替わる場合があります。
 
-## ビルド
+## 開発者向け
 
-Windowsと.NET 10 SDKが必要です。依存パッケージは追加しておらず、NuGet設定は公式nuget.orgのみを指定しています。
+Windowsと.NET 10 SDKが必要です。依存パッケージは追加していません。
 
 ```powershell
 dotnet restore .\IMESign.slnx --configfile .\NuGet.Config
 dotnet build .\IMESign.slnx --no-restore
 ```
 
-ソリューションには製品、単体テスト、IMEプローブ、アイコン生成、画像検証、配布パッケージ作成の6プロジェクトが含まれます。.NET Analyzersは通常のビルドで実行されます。
-
-自己完結型のWindows x64発行物を作る場合は、ランタイムIDを指定して復元してから発行します。
+単体テストは独自のコンソールランナーで実行します。
 
 ```powershell
-dotnet restore .\IMESign.csproj --runtime win-x64 --configfile .\NuGet.Config
-dotnet publish .\IMESign.csproj --configuration Release --runtime win-x64 --self-contained true --no-restore `
-  -p:PublishSingleFile=true `
-  -p:EnableCompressionInSingleFile=true `
-  -p:IncludeNativeLibrariesForSelfExtract=true `
-  -p:PublishTrimmed=false `
-  -p:DebugSymbols=false `
-  -p:DebugType=None `
-  -o .\publish\win-x64
-```
-
-発行フォルダーには`IMESign.exe`が1つだけ生成され、.NET Desktop Runtimeの事前導入は不要です。WPF互換性のためトリミングは無効です。配布サイズを抑えるため単一ファイル圧縮を有効にしています。起動時にアセンブリを解凍するため環境によって起動時間やメモリ使用量に影響する場合があります。PDBファイルは発行しません。SDKのsingle-file hostに残るPEデバッグ参照は配布用コピーで除去し、その前後でファイル長が変わらず、差分がPEデバッグ情報の領域だけに限定されることをパッケージングツールで検証します。
-
-```powershell
-dotnet run --no-restore --project .\validation\Packaging\Packaging.csproj --configuration Release -- `
-  .\publish\win-x64 .\publish\release-v1.0.0
-```
-
-配布ツールは配布用コピーからPEデバッグディレクトリとその参照データを除去し、`publish\release-v1.0.0\IMESign-v1.0.0-win-x64`にEXE、プロジェクトの`LICENSE`、.NETのライセンスと第三者通知、Windows SDKのライセンスと第三者通知を作成し、同階層に`IMESign-v1.0.0-win-x64.zip`を作ります。PE後処理で変更されるのはデバッグ情報の領域だけで、単一ファイルバンドル本体の他のバイトが保持されたことも検査します。発行元EXEは変更せず、出力先がすでに存在するときは上書きしません。
-
-## 自動テスト
-
-単体テストは.NET標準のコンソールアプリケーションとして実行します。
-
-```powershell
-dotnet build .\tests\IMESign.UnitTests\IMESign.UnitTests.csproj --no-restore
 dotnet run --no-build --no-restore --project .\tests\IMESign.UnitTests\IMESign.UnitTests.csproj
 ```
 
-`dotnet test`ではなく、上記の`dotnet run`で表示される成功件数を確認してください。
-
-## 検証ツールと診断ログ
-
-通常利用では詳細診断ログを出力しません。開発者が明示してビルドした場合だけ有効になります。
-
-```powershell
-dotnet build .\IMESign.csproj --configuration Debug --no-restore -p:IMESignEnableDiagnostics=true
-```
-
-診断ログはユーザーのローカルデータ領域に保存されます。診断時にも入力内容、キー入力履歴、クリップボード、ウィンドウタイトルを記録しません。IMEプローブを使う場合は`validation/ImeProbe`の説明とソースを確認し、ログを公開する前に個人情報が含まれていないことを確認してください。
-
-## リソース
-
-状態表示画像は`Assets/ImeOn.png`と`Assets/ImeOff.png`、アプリケーションアイコンは`Assets/IMESign.ico`です。ICOの元図形と生成手順は`validation/IconGenerator`にあります。
-
 ## プライバシーとセキュリティ
 
-IMESignはネットワーク通信やテレメトリを行わず、入力文字、キー入力履歴、クリップボード内容を読み取り・保存しません。IME状態の取得に必要な前面ウィンドウ、フォーカス、UI Automationのコントロール情報だけを参照します。設定はローカルのユーザー領域に保存します。
+IMESignはネットワーク通信やテレメトリを行わず、入力文字、キー入力履歴、クリップボード内容を読み取り・保存しません。標準配布版は詳細診断ログを出力しません。設定はローカルのユーザー領域に保存します。
 
 ## ライセンス
 

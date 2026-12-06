@@ -33,6 +33,7 @@ coverage.*
 .scannerwork/
 .sonarlint/
 publish/
+/artifacts/
 
 # Local configuration and credentials
 .env

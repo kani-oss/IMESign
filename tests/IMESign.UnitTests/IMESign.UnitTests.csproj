@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>IMESign.UnitTests</AssemblyName>
+    <DefineConstants Condition="'$(IMESignEnableDiagnostics)' == 'true'">$(DefineConstants);IMESIGN_ENABLE_DIAGNOSTICS</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\IMESign.csproj" />

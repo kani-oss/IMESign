@@ -28,6 +28,11 @@ internal readonly record struct AutomationFocusElement(
     bool? TextIsReadOnly,
     bool IsKeyboardFocusable)
 {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+    /// <summary>UIAワーカー内で比較したRuntimeIdの状態。識別値自体は保持・記録しない。</summary>
+    public AutomationRuntimeIdComparison RuntimeIdComparison { get; init; } = AutomationRuntimeIdComparison.Unavailable;
+#endif
+
     /// <summary>入力判定に使える情報がない場合の値。失敗理由は固定ラベルで示す。</summary>
     /// <param name="source">未取得の理由を表す固定文字列。</param>
     /// <returns>誤って入力欄と分類しない空のスナップショット。</returns>
@@ -35,13 +40,55 @@ internal readonly record struct AutomationFocusElement(
         new(false, IntPtr.Zero, source, "None", FocusControlKind.Unknown, false, null, false, null, false);
 }
 
+#if IMESIGN_ENABLE_DIAGNOSTICS
+/// <summary>RuntimeId比較結果を、不一致と取得不能を分けて表す診断状態。</summary>
+internal enum AutomationRuntimeIdComparison
+{
+    /// <summary>UIA要素またはRuntimeIdを取得できず、比較不能。</summary>
+    Unavailable,
+    /// <summary>比較対象となる前回要素がなく、現在値を基準として登録。</summary>
+    Baseline,
+    /// <summary>前回成功したUIA照会と同じRuntimeId。</summary>
+    Unchanged,
+    /// <summary>前回成功したUIA照会と異なるRuntimeId。</summary>
+    Changed
+}
+
+/// <summary>RuntimeId配列を固定上限内で比較し、値をログに出さず状態と次の比較基準だけを返す。</summary>
+internal static class AutomationRuntimeIdPolicy
+{
+    /// <summary>一時保持するRuntimeId構成要素数の上限。異常に大きい値は比較不能にする。</summary>
+    public const int MaximumComponents = 64;
+
+    /// <summary>前回と今回の配列を比較する。取得失敗時は古い基準を破棄して判定不能を返す。</summary>
+    /// <param name="previous">前回成功時の配列。未取得ならnull。</param>
+    /// <param name="current">今回ワーカー内で取得した配列。取得失敗ならnull。</param>
+    /// <returns>RuntimeIdを含まない比較状態と、次回用の上限付き基準値。</returns>
+    public static (AutomationRuntimeIdComparison Status, int[]? Next) Compare(int[]? previous, int[]? current)
+    {
+        if (current is null || current.Length == 0 || current.Length > MaximumComponents)
+            return (AutomationRuntimeIdComparison.Unavailable, null);
+        if (previous is null || previous.Length == 0 || previous.Length > MaximumComponents)
+            return (AutomationRuntimeIdComparison.Baseline, current);
+        return (previous.AsSpan().SequenceEqual(current)
+            ? AutomationRuntimeIdComparison.Unchanged
+            : AutomationRuntimeIdComparison.Changed, current);
+    }
+}
+#endif
+
 /// <summary>一回のフォーカス照会に必要な要求番号と対象世代。</summary>
 /// <param name="RequestId">生成順に増える要求番号。</param>
 /// <param name="FocusGeneration">フォーカス通知ごとに変わる世代番号。</param>
 /// <param name="ForegroundRoot">要求を作った時点の前面ウィンドウRootOwner。</param>
 /// <param name="GuiFocusWindow">要求時点でUSER32が報告したGUIフォーカスHWND。</param>
 internal readonly record struct AutomationFocusRequest(
-    long RequestId, long FocusGeneration, IntPtr ForegroundRoot, IntPtr GuiFocusWindow);
+    long RequestId, long FocusGeneration, IntPtr ForegroundRoot, IntPtr GuiFocusWindow)
+{
+    /// <summary>キュー投入時刻と親サンプル。時刻は単調時計で保持する。</summary>
+    public long QueuedTimestamp { get; init; }
+    public long SampleId { get; init; }
+}
 
 /// <summary>バックグラウンド照会の値結果。UI AutomationやCOMオブジェクトは保持しない。</summary>
 /// <param name="Request">結果が対応する要求。</param>
@@ -54,7 +101,11 @@ internal readonly record struct AutomationFocusResult(
     AutomationFocusElement Element,
     AutomationFocusFailure Failure,
     long ElapsedMilliseconds,
-    string? ExceptionType);
+    string? ExceptionType)
+{
+    /// <summary>ワーカー照会完了時刻を単調時計で保持する。</summary>
+    public long CompletedTimestamp { get; init; }
+}
 
 /// <summary>タイムアウトしても実行中の同期呼び出しを表す、単一進行中状態。</summary>
 /// <param name="Request">実行中の要求。</param>
@@ -141,26 +192,48 @@ internal sealed class AutomationFocusWorker : IDisposable
     /// <returns>終了処理が始まっておらず要求を登録できた場合true。</returns>
     public bool Request(AutomationFocusRequest request)
     {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        AutomationFocusRequest? replaced;
+#endif
         lock (_sync)
         {
             if (_stopping) return false;
             // 低速なプロバイダーに要求が積み上がらないよう、未実行要求は常に最新値で置き換える。
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            replaced = _pendingRequest;
+#endif
             _pendingRequest = request;
             _requestAvailable.Set();
-            return true;
         }
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        if (replaced is { } oldRequest)
+            DiagnosticLog.WriteMetric("UIA_REQUEST_REPLACED", 0, oldRequest.SampleId, oldRequest.RequestId, 0,
+                oldRequest.QueuedTimestamp, Stopwatch.GetTimestamp(), $"ReplacementRequestId={request.RequestId}");
+#endif
+        return true;
     }
 
     /// <summary>新規要求を止める。実行中のCOM呼び出しは強制中断せず、UI終了を待たせない。</summary>
     public void Dispose()
     {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        AutomationFocusRequest? discarded;
+#endif
         lock (_sync)
         {
             if (_stopping) return;
             _stopping = true;
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            discarded = _pendingRequest;
+#endif
             _pendingRequest = null;
             _requestAvailable.Set();
         }
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        if (discarded is { } request)
+            DiagnosticLog.WriteMetric("UIA_REQUEST_DISCARDED", 0, request.SampleId, request.RequestId, 0,
+                request.QueuedTimestamp, Stopwatch.GetTimestamp(), "Reason=WorkerStopping");
+#endif
         GC.SuppressFinalize(this);
     }
 
@@ -184,6 +257,9 @@ internal sealed class AutomationFocusWorker : IDisposable
                     _activeCall = new AutomationFocusActiveCall(request, startedTimestamp, false);
                 }
 
+                DiagnosticLog.WriteMetric("UIA_REQUEST_STARTED", 0, request.SampleId, request.RequestId, 0,
+                    request.QueuedTimestamp, startedTimestamp, "Outcome=Started");
+
                 var result = Execute(request, startedTimestamp);
                 bool mayPublish;
                 lock (_sync)
@@ -196,6 +272,8 @@ internal sealed class AutomationFocusWorker : IDisposable
                 {
                     try
                     {
+                        DiagnosticLog.WriteMetric("UIA_QUERY_COMPLETED", 0, request.SampleId, request.RequestId, 0,
+                            startedTimestamp, Stopwatch.GetTimestamp(), $"Failure={result.Failure} QueryElapsedMs={result.ElapsedMilliseconds}");
                         _publish(result);
                     }
                     catch (Exception exception) when (exception is InvalidOperationException)
@@ -204,6 +282,14 @@ internal sealed class AutomationFocusWorker : IDisposable
                         DiagnosticLog.WriteException("AUTOMATION_RESULT_DISPATCH_FAILED", exception);
                     }
                 }
+#if IMESIGN_ENABLE_DIAGNOSTICS
+                else
+                {
+                    DiagnosticLog.WriteMetric("UIA_RESULT_DISCARDED", 0, result.Request.SampleId,
+                        result.Request.RequestId, 0, result.CompletedTimestamp, Stopwatch.GetTimestamp(),
+                        "Reason=WorkerStopping");
+                }
+#endif
             }
         }
         catch (ObjectDisposedException exception)
@@ -248,8 +334,13 @@ internal sealed class AutomationFocusWorker : IDisposable
             failure = AutomationFocusFailure.TimedOut;
         }
 
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        return new AutomationFocusResult(request, element, failure,
+            (long)elapsed.TotalMilliseconds, exceptionType) { CompletedTimestamp = Stopwatch.GetTimestamp() };
+#else
         return new AutomationFocusResult(request, element, failure,
             (long)elapsed.TotalMilliseconds, exceptionType);
+#endif
     }
 
     /// <summary>COM/UIAプロバイダーの一時的失敗として回復可能な例外だけを分類する。</summary>

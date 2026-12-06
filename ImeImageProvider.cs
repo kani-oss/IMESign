@@ -1,4 +1,5 @@
 using System.IO;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media.Imaging;
 
@@ -16,8 +17,13 @@ internal static class ImeImageProvider
     /// <param name="state">ONまたはOFF。Unknownは画像選択として不正。</param>
     /// <param name="customPath">任意のユーザーPNGファイル。</param>
     /// <returns>UIスレッド間で共有できるフリーズ済み画像。</returns>
-    public static BitmapSource Load(ImeState state, string? customPath)
+    public static BitmapSource Load(ImeState state, string? customPath, long sampleId = 0, long displayId = 0)
     {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        var started = Stopwatch.GetTimestamp();
+#else
+        const long started = 0;
+#endif
         if (state is not (ImeState.On or ImeState.Off))
             throw new ArgumentOutOfRangeException(nameof(state));
 
@@ -28,14 +34,28 @@ internal static class ImeImageProvider
             var custom = TryLoadCustom(customPath);
             if (custom is not null)
             {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+                var loadedAt = Stopwatch.GetTimestamp();
+#else
+                const long loadedAt = 0;
+#endif
                 DiagnosticLog.Write("IMAGE_LOAD", $"Source=Custom Result=Success PixelWidth={custom.PixelWidth} PixelHeight={custom.PixelHeight}");
+                DiagnosticLog.WriteMetric("IMAGE_LOAD", 0, sampleId, 0, displayId, started,
+                    loadedAt, "Source=Custom Result=Success");
                 return custom;
             }
             DiagnosticLog.Write("IMAGE_FALLBACK", $"Source=Custom Result=Standard State={state}");
         }
 
         var standard = state == ImeState.On ? DefaultOn.Value : DefaultOff.Value;
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        var standardLoadedAt = Stopwatch.GetTimestamp();
+#else
+        const long standardLoadedAt = 0;
+#endif
         DiagnosticLog.Write("IMAGE_LOAD", $"Source=EmbeddedStandard State={state} Result=Success PixelWidth={standard.PixelWidth} PixelHeight={standard.PixelHeight}");
+        DiagnosticLog.WriteMetric("IMAGE_LOAD", 0, sampleId, 0, displayId, started,
+            standardLoadedAt, $"Source=EmbeddedOrFallback State={state}");
         return standard;
     }
 
