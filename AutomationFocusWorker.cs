@@ -28,10 +28,10 @@ internal readonly record struct AutomationFocusElement(
     bool? TextIsReadOnly,
     bool IsKeyboardFocusable)
 {
-#if IMESIGN_ENABLE_DIAGNOSTICS
-    /// <summary>UIAワーカー内で比較したRuntimeIdの状態。識別値自体は保持・記録しない。</summary>
+    /// <summary>UIAワーカー内で比較したRuntimeIdの状態。識別値自体は判定スナップショットへ含めない。</summary>
     public AutomationRuntimeIdComparison RuntimeIdComparison { get; init; } = AutomationRuntimeIdComparison.Unavailable;
-#endif
+    /// <summary>RuntimeId整数列から作った非可逆比較値。ログへ記録しない。</summary>
+    public AutomationRuntimeIdFingerprint? RuntimeIdFingerprint { get; init; }
 
     /// <summary>入力判定に使える情報がない場合の値。失敗理由は固定ラベルで示す。</summary>
     /// <param name="source">未取得の理由を表す固定文字列。</param>
@@ -40,8 +40,7 @@ internal readonly record struct AutomationFocusElement(
         new(false, IntPtr.Zero, source, "None", FocusControlKind.Unknown, false, null, false, null, false);
 }
 
-#if IMESIGN_ENABLE_DIAGNOSTICS
-/// <summary>RuntimeId比較結果を、不一致と取得不能を分けて表す診断状態。</summary>
+/// <summary>RuntimeId比較結果を、変化と取得不能を分けて表す機能判定値。</summary>
 internal enum AutomationRuntimeIdComparison
 {
     /// <summary>UIA要素またはRuntimeIdを取得できず、比較不能。</summary>
@@ -54,7 +53,12 @@ internal enum AutomationRuntimeIdComparison
     Changed
 }
 
-/// <summary>RuntimeId配列を固定上限内で比較し、値をログに出さず状態と次の比較基準だけを返す。</summary>
+/// <summary>直前に適用されたUIA要素と比較するため、RuntimeId列を不可逆に要約した値。</summary>
+/// <param name="First">独立した64bit集約値1。</param>
+/// <param name="Second">独立した64bit集約値2。</param>
+internal readonly record struct AutomationRuntimeIdFingerprint(ulong First, ulong Second);
+
+/// <summary>RuntimeId配列を固定上限内で比較し、要素ID自体をログや受渡し値へ含めず状態だけ返す。</summary>
 internal static class AutomationRuntimeIdPolicy
 {
     /// <summary>一時保持するRuntimeId構成要素数の上限。異常に大きい値は比較不能にする。</summary>
@@ -63,20 +67,31 @@ internal static class AutomationRuntimeIdPolicy
     /// <summary>前回と今回の配列を比較する。取得失敗時は古い基準を破棄して判定不能を返す。</summary>
     /// <param name="previous">前回成功時の配列。未取得ならnull。</param>
     /// <param name="current">今回ワーカー内で取得した配列。取得失敗ならnull。</param>
-    /// <returns>RuntimeIdを含まない比較状態と、次回用の上限付き基準値。</returns>
-    public static (AutomationRuntimeIdComparison Status, int[]? Next) Compare(int[]? previous, int[]? current)
+    /// <returns>RuntimeId配列を保持せず、診断状態と非可逆比較値だけを返す。</returns>
+    public static (AutomationRuntimeIdComparison Status, AutomationRuntimeIdFingerprint? Next) Compare(
+        AutomationRuntimeIdFingerprint? previous, int[]? current)
     {
         if (current is null || current.Length == 0 || current.Length > MaximumComponents)
             return (AutomationRuntimeIdComparison.Unavailable, null);
-        if (previous is null || previous.Length == 0 || previous.Length > MaximumComponents)
-            return (AutomationRuntimeIdComparison.Baseline, current);
-        return (previous.AsSpan().SequenceEqual(current)
-            ? AutomationRuntimeIdComparison.Unchanged
-            : AutomationRuntimeIdComparison.Changed, current);
+        var first = 14695981039346656037UL;
+        var second = 7809847782465536322UL;
+        foreach (var component in current)
+        {
+            var bits = unchecked((uint)component);
+            first = (first ^ bits) * 1099511628211UL;
+            second ^= bits + 0x9E3779B97F4A7C15UL + (second << 6) + (second >> 2);
+            second = (second << 27) | (second >> 37);
+            second *= 0x3C79AC492BA7B653UL;
+        }
+        first ^= (uint)current.Length;
+        second ^= ((ulong)current.Length << 32) | (uint)current.Length;
+        var fingerprint = new AutomationRuntimeIdFingerprint(first, second);
+        if (previous is not { } prior)
+            return (AutomationRuntimeIdComparison.Baseline, fingerprint);
+        return (prior == fingerprint ? AutomationRuntimeIdComparison.Unchanged
+            : AutomationRuntimeIdComparison.Changed, fingerprint);
     }
 }
-#endif
-
 /// <summary>一回のフォーカス照会に必要な要求番号と対象世代。</summary>
 /// <param name="RequestId">生成順に増える要求番号。</param>
 /// <param name="FocusGeneration">フォーカス通知ごとに変わる世代番号。</param>
@@ -85,6 +100,10 @@ internal static class AutomationRuntimeIdPolicy
 internal readonly record struct AutomationFocusRequest(
     long RequestId, long FocusGeneration, IntPtr ForegroundRoot, IntPtr GuiFocusWindow)
 {
+    /// <summary>要求時に取得したGUIフォーカスHWNDのスレッド識別子。</summary>
+    public uint GuiFocusThreadId { get; init; }
+    /// <summary>要求時に取得したGUIフォーカスHWNDのプロセス識別子。</summary>
+    public uint GuiFocusProcessId { get; init; }
     /// <summary>キュー投入時刻と親サンプル。時刻は単調時計で保持する。</summary>
     public long QueuedTimestamp { get; init; }
     public long SampleId { get; init; }
@@ -364,9 +383,147 @@ internal static class AutomationFocusResultPolicy
         IntPtr currentForegroundRoot,
         IntPtr currentGuiFocusWindow,
         long lastAppliedRequestId) =>
+        IsCurrentRequestAndRoot(result, currentFocusGeneration, currentForegroundRoot, lastAppliedRequestId)
+        && result.Request.GuiFocusWindow == currentGuiFocusWindow;
+
+    /// <summary>GUIフォーカスの可否とは分けて、要求順・世代・前面Rootだけを検証する。</summary>
+    /// <param name="result">UIAワーカーが返した値スナップショット。</param>
+    /// <param name="currentFocusGeneration">現在のフォーカス世代。</param>
+    /// <param name="currentForegroundRoot">現在の前面RootOwner。</param>
+    /// <param name="lastAppliedRequestId">最後に適用した要求ID。</param>
+    /// <returns>要求順、世代、RootOwnerが有効な場合true。</returns>
+    public static bool IsCurrentRequestAndRoot(AutomationFocusResult result,
+        long currentFocusGeneration, IntPtr currentForegroundRoot, long lastAppliedRequestId) =>
         result.Request.RequestId > lastAppliedRequestId
         && result.Request.FocusGeneration == currentFocusGeneration
         && result.Request.ForegroundRoot != IntPtr.Zero
-        && result.Request.ForegroundRoot == currentForegroundRoot
-        && result.Request.GuiFocusWindow == currentGuiFocusWindow;
+        && result.Request.ForegroundRoot == currentForegroundRoot;
+
+    /// <summary>要求・世代・Root・GUI HWNDに加え、GUI HWND所有者も一致する結果だけを適用する。</summary>
+    /// <param name="result">UIAワーカーが返した値スナップショット。</param>
+    /// <param name="currentFocusGeneration">現在のフォーカス世代。</param>
+    /// <param name="currentForegroundRoot">現在の前面RootOwner。</param>
+    /// <param name="currentGuiFocusWindow">現在のGUIフォーカスHWND。</param>
+    /// <param name="currentGuiFocusAvailable">現在のGUIフォーカスを有効に取得できたか。</param>
+    /// <param name="currentThreadId">現在HWNDのスレッドID。</param>
+    /// <param name="currentProcessId">現在HWNDのプロセスID。</param>
+    /// <param name="lastAppliedRequestId">最後に適用した要求ID。</param>
+    /// <returns>要求時と現在のフォーカスコンテキストが一致する場合true。</returns>
+    public static bool IsCurrentInGuiFocusContext(AutomationFocusResult result,
+        long currentFocusGeneration, IntPtr currentForegroundRoot,
+        IntPtr currentGuiFocusWindow, bool currentGuiFocusAvailable,
+        uint currentThreadId, uint currentProcessId, long lastAppliedRequestId) =>
+        IsCurrentRequestAndRoot(result, currentFocusGeneration, currentForegroundRoot, lastAppliedRequestId)
+        && AutomationFocusCachePolicy.Compare(result.Request.GuiFocusWindow,
+            result.Request.GuiFocusThreadId, result.Request.GuiFocusProcessId,
+            currentGuiFocusWindow, currentGuiFocusAvailable,
+            currentThreadId, currentProcessId) == AutomationFocusCacheContext.Match;
+}
+
+/// <summary>適用済みUIAキャッシュと現在のGUIフォーカスが同じ取得コンテキストかを表す。</summary>
+internal enum AutomationFocusCacheContext
+{
+    /// <summary>両時点でフォーカス先が取得不能、または取得先と識別情報が一致している。</summary>
+    Match,
+    /// <summary>比較に必要なGUIフォーカスまたはHWND識別情報が不足している。</summary>
+    Unavailable,
+    /// <summary>取得要求時と現在でGUIフォーカス先またはHWND所有者が異なる。</summary>
+    Mismatch,
+    /// <summary>過去に不一致で破棄され、再取得まで再利用できない。</summary>
+    Discarded
+}
+
+/// <summary>適用済みUIAキャッシュを現在のフォーカスコンテキストで再利用できるか判定する。</summary>
+internal static class AutomationFocusCachePolicy
+{
+    /// <summary>要求時と利用時のGUIフォーカスおよびHWND所有者を比較する。</summary>
+    /// <param name="requestedFocus">UIA要求時のGUIフォーカスHWND。</param>
+    /// <param name="requestedThreadId">要求時HWNDのスレッドID。</param>
+    /// <param name="requestedProcessId">要求時HWNDのプロセスID。</param>
+    /// <param name="currentFocus">現在取得したGUIフォーカスHWND。</param>
+    /// <param name="currentFocusAvailable">現在のGUIフォーカスが有効に取得できたか。</param>
+    /// <param name="currentThreadId">現在HWNDのスレッドID。</param>
+    /// <param name="currentProcessId">現在HWNDのプロセスID。</param>
+    /// <returns>一致、不一致、または比較不能のいずれか。</returns>
+    public static AutomationFocusCacheContext Compare(nint requestedFocus,
+        uint requestedThreadId, uint requestedProcessId, nint currentFocus,
+        bool currentFocusAvailable, uint currentThreadId, uint currentProcessId)
+    {
+        var requestedAvailable = requestedFocus != IntPtr.Zero;
+        var currentAvailable = currentFocusAvailable && currentFocus != IntPtr.Zero;
+
+        // GUIフォーカスを一貫して取得できないアプリでは、同じ不明状態を許容しUIA判定を保つ。
+        if (!requestedAvailable && !currentAvailable) return AutomationFocusCacheContext.Match;
+        // 一方だけ取得できない状態は不一致と断定せず、このサンプルだけキャッシュを使わない。
+        if (!requestedAvailable || !currentAvailable) return AutomationFocusCacheContext.Unavailable;
+        if (requestedFocus != currentFocus) return AutomationFocusCacheContext.Mismatch;
+
+        // HWND値が再利用されても、所有スレッドまたはプロセスが変われば別コンテキストとする。
+        if (requestedThreadId == 0 || requestedProcessId == 0
+            || currentThreadId == 0 || currentProcessId == 0)
+            return AutomationFocusCacheContext.Unavailable;
+        return requestedThreadId == currentThreadId && requestedProcessId == currentProcessId
+            ? AutomationFocusCacheContext.Match
+            : AutomationFocusCacheContext.Mismatch;
+    }
+}
+
+/// <summary>UIA適用要求のフォーカスコンテキストと破棄状態を保持し、復帰時の古い再利用を防ぐ。</summary>
+internal sealed class AutomationFocusCacheContextTracker
+{
+    private bool _hasRequest;
+    private bool _discarded;
+    private long _discardedThroughRequestId;
+    private AutomationFocusRequest _request;
+
+    /// <summary>最新の適用済みUIA要求を取得する。</summary>
+    public AutomationFocusRequest Request => _request;
+
+    /// <summary>破棄時点より後に発行された要求かを確認する。</summary>
+    /// <param name="request">適用しようとしているUIA要求。</param>
+    /// <returns>破棄境界より後、または未破棄ならtrue。</returns>
+    public bool CanApply(AutomationFocusRequest request) =>
+        !_discarded || request.RequestId > _discardedThroughRequestId;
+
+    /// <summary>新しいUIA結果を適用し、以前の破棄状態を解除する。</summary>
+    /// <param name="request">UIA要求時に記録したフォーカス情報。</param>
+    public bool Apply(AutomationFocusRequest request)
+    {
+        if (!CanApply(request)) return false;
+        _request = request;
+        _hasRequest = true;
+        _discarded = false;
+        _discardedThroughRequestId = 0;
+        return true;
+    }
+
+    /// <summary>現在のフォーカス情報を比較し、不一致後の再利用を恒久的に止める。</summary>
+    /// <param name="currentFocus">現在のGUIフォーカスHWND。</param>
+    /// <param name="currentFocusAvailable">GUIフォーカスを有効に取得できたか。</param>
+    /// <param name="currentThreadId">現在HWNDのスレッドID。</param>
+    /// <param name="currentProcessId">現在HWNDのプロセスID。</param>
+    /// <param name="latestIssuedRequestId">現在までに発行済みの最大要求ID。</param>
+    /// <returns>一致、不一致、取得不能、または破棄済み。</returns>
+    public AutomationFocusCacheContext Observe(nint currentFocus, bool currentFocusAvailable,
+        uint currentThreadId, uint currentProcessId, long latestIssuedRequestId)
+    {
+        if (!_hasRequest || _discarded) return AutomationFocusCacheContext.Discarded;
+        var context = AutomationFocusCachePolicy.Compare(_request.GuiFocusWindow,
+            _request.GuiFocusThreadId, _request.GuiFocusProcessId,
+            currentFocus, currentFocusAvailable, currentThreadId, currentProcessId);
+        if (context == AutomationFocusCacheContext.Mismatch)
+        {
+            _discarded = true;
+            _discardedThroughRequestId = Math.Max(_discardedThroughRequestId, latestIssuedRequestId);
+        }
+        return context;
+    }
+
+    /// <summary>タイムアウト等で値を再利用できない状態にする。</summary>
+    /// <param name="latestIssuedRequestId">破棄時点までに発行済みの最大要求ID。</param>
+    public void Discard(long latestIssuedRequestId)
+    {
+        _discarded = true;
+        _discardedThroughRequestId = Math.Max(_discardedThroughRequestId, latestIssuedRequestId);
+    }
 }

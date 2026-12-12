@@ -65,7 +65,16 @@ internal static class Program
             ("UIA provider exceptions become unavailable results", AutomationProviderExceptionIsContained),
             ("UIA shutdown does not wait for an in-flight provider", AutomationShutdownDoesNotWait),
             ("old UIA results are rejected by request, focus generation, and window", StaleAutomationResultsAreRejected),
-            ("spreadsheet cell selection differs from cell editing", SpreadsheetCellSelectionIsSuppressed),
+            ("applied UIA cache is bound to its GUI focus context", AutomationCacheContextMustMatch),
+            ("discarded UIA context is not reused when the original HWND returns", AutomationCacheIsNotRevived),
+            ("late UIA from another GUI HWND does not discard current cache", LateOtherContextResultPreservesCache),
+            ("GUI focus change before generation update cannot poison spreadsheet selection", EarlyGuiFocusChangeDoesNotPoisonSelection),
+            ("spreadsheet cell selection is not input focus even with a caret", SpreadsheetCellSelectionIsSuppressed),
+            ("known spreadsheet selection suppresses repeated weak fallbacks", SpreadsheetSelectionFallbackRemainsSuppressed),
+            ("fresh editable UIA and changed HWND identity override spreadsheet cache", SpreadsheetFreshInputAndHwndReuseAreHandled),
+            ("fresh UnknownWithCaret is suppressed but an explicit same-HWND Edit wins", SpreadsheetUnknownCaretAndFreshEditAreSeparated),
+            ("same-HWND same-type editable controls are distinguished by transient UIA identity", SameTypeInputIdentityCreatesTransition),
+            ("an unadopted UIA RuntimeId query cannot erase an accepted target change", StaleRuntimeIdQueriesUseAcceptedBaseline),
             ("text document needs writable TextPattern and keyboard focus", DocumentRequiresWritableTextPattern),
             ("non-input focus and unknown IME state never request a popup", PopupPolicySuppressesNonInputActions),
             ("taskbar and transient menu surfaces cannot trigger window-change popups", TaskbarActivationIsSuppressed),
@@ -73,6 +82,11 @@ internal static class Program
             ("diagnostic queue is bounded and never waits when full", DiagnosticQueueIsBounded),
             ("diagnostic timing uses monotonic stopwatch ticks", DiagnosticTimingUsesStopwatch),
             ("diagnostic file failures are isolated from monitoring", DiagnosticFileFailureIsIsolated),
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            ("diagnostic support types are compiled into the diagnostic build", DiagnosticSupportTypesMatchBuildFlavor),
+#else
+            ("diagnostic support types are excluded from the standard build", DiagnosticSupportTypesMatchBuildFlavor),
+#endif
             ("event and UIA evaluations respect a shared 50ms rate limit", ExtraEvaluationRateLimitIsShared),
             ("fast IME polling pauses at defined thresholds and resumes by reason", FastImePauseAndResumeRules),
             ("fast IME state transitions synchronize both baselines only after safety validation", FastImeStateSynchronizesBaselines),
@@ -82,16 +96,28 @@ internal static class Program
             ("confirmed focus loss followed by input focus creates one transition", ConfirmedFocusLossAndRegainCreatesTransition),
             ("a real input target change resets the previous focus state", InputTargetChangeCreatesTransition),
             ("a WinEvent alone cannot repeat a popup for the same input element", WinEventNeedsConfirmedFocusChange),
+            ("fresh UIA confirmation does not repeat a fallback popup", FreshUiaDoesNotRepeatFallbackTransition),
+            ("temporary UIA loss preserves NotFocused against a same-context caret fallback", UiaLossDoesNotRegainFocusFromCaretAlone),
+            ("temporary UIA loss preserves Focused and does not repeat a popup", UiaLossPreservesFocusedState),
+            ("a current foreground focus event can confirm caret fallback after focus loss", CurrentFocusEventConfirmsCaretFallback),
+            ("stale or internal focus events cannot confirm caret fallback", StaleFocusEventCannotConfirmCaretFallback),
+            ("a strong UIA recovery consumes a pending focus loss exactly once", StrongUiaRecoveryConsumesPendingFocusLoss),
+            ("fresh unknown UIA may still use its current caret fallback", FreshUnknownUiaKeepsCaretFallback),
+            ("context entry and UIA recovery work when UIA is unavailable", FallbackContextEntryAndUiaRecoveryWork),
             ("Unknown suppresses IME display but preserves its baseline for revalidation", UnknownFocusPreservesImeChange),
 #if IMESIGN_ENABLE_DIAGNOSTICS
             ("RuntimeId comparison distinguishes changes from unavailable values", RuntimeIdComparisonIsTriState),
-            ("diagnostic RuntimeId status does not alter UIA reevaluation", RuntimeIdStatusDoesNotAffectEvaluation),
+            ("changed RuntimeId schedules an input target reevaluation", RuntimeIdChangeAffectsEvaluation),
             ("window relation diagnostics keep unknown distinct from mismatch", DiagnosticWindowRelationsDistinguishUnknown),
             ("later periodic suppression preserves the accepted render measurement", LaterSuppressionPreservesRenderMeasurement),
             ("replacement ends the previous render measurement", RenderReplacementEndsPreviousMeasurement),
             ("stale render notification cannot complete a newer request", StaleRenderNotificationCannotCompleteNewRequest),
             ("render measurement end records missing notification reason", RenderEndRecordsMissingNotificationReason),
             ("event batches preserve first and last timestamps for sample latency", EventBatchPreservesBounds),
+            ("diagnostic class names use a strict known-class allowlist", DiagnosticClassNamesUseAllowlist),
+            ("diagnostic window aliases are stable, bounded, and thread safe", DiagnosticWindowAliasesAreStableAndBounded),
+            ("WinEvent diagnostics use bounded nonblocking storage and count drops", DiagnosticWinEventBufferIsBounded),
+            ("diagnostic log sequences follow accepted queue order and expose drops", DiagnosticLogSequenceTracksAcceptedRows),
 #endif
             ("text input focus and IME transitions still request a popup", PopupPolicyKeepsRequiredInputTriggers),
             ("IME popup content is the PNG image without a backplate", PopupUsesRawImageContent)
@@ -854,7 +880,11 @@ internal static class Program
     /// <summary>返却が遅れた結果を要求番号、フォーカス世代、前面ウィンドウの全てで拒否する。</summary>
     private static void StaleAutomationResultsAreRejected()
     {
-        var request = new AutomationFocusRequest(12, 7, new IntPtr(50), new IntPtr(51));
+        var request = new AutomationFocusRequest(12, 7, new IntPtr(50), new IntPtr(51))
+        {
+            GuiFocusThreadId = 20,
+            GuiFocusProcessId = 30
+        };
         var result = new AutomationFocusResult(request, SampleAutomationElement(), AutomationFocusFailure.None, 10, null);
         True(!AutomationFocusResultPolicy.IsCurrent(result, 7, new IntPtr(50), new IntPtr(51), 12),
             "already applied request IDs are duplicates");
@@ -866,6 +896,145 @@ internal static class Program
             "GUI focus changes invalidate results even inside the same foreground window");
         True(AutomationFocusResultPolicy.IsCurrent(result, 7, new IntPtr(50), new IntPtr(51), 10),
             "a newer result for the current root and generation is accepted");
+        True(AutomationFocusResultPolicy.IsCurrentInGuiFocusContext(result, 7,
+                new IntPtr(50), new IntPtr(51), true, 20, 30, 10),
+            "a UIA result also requires matching GUI HWND owner identity");
+        True(!AutomationFocusResultPolicy.IsCurrentInGuiFocusContext(result, 7,
+                new IntPtr(50), new IntPtr(51), true, 21, 30, 10),
+            "an in-flight result cannot apply after the same numeric HWND is reused");
+    }
+
+    /// <summary>GUIフォーカスの取得不能とHWND・所有者の不一致を区別し、キャッシュ再利用条件を検証する。</summary>
+    private static void AutomationCacheContextMustMatch()
+    {
+        var hwndA = new IntPtr(50);
+        var hwndB = new IntPtr(51);
+        True(AutomationFocusCachePolicy.Compare(hwndA, 7, 8, hwndA, true, 7, 8)
+            == AutomationFocusCacheContext.Match,
+            "same HWND and owner identity may reuse the cache");
+        True(AutomationFocusCachePolicy.Compare(hwndA, 7, 8, hwndB, true, 7, 8)
+            == AutomationFocusCacheContext.Mismatch,
+            "a different HWND invalidates the cache even before generation changes");
+        True(AutomationFocusCachePolicy.Compare(hwndA, 7, 8, hwndA, true, 9, 8)
+            == AutomationFocusCacheContext.Mismatch,
+            "same numeric HWND with a different thread detects reuse");
+        True(AutomationFocusCachePolicy.Compare(hwndA, 7, 8, IntPtr.Zero, false, 0, 0)
+            == AutomationFocusCacheContext.Unavailable,
+            "temporary GUI focus loss is indeterminate rather than a window mismatch");
+        True(AutomationFocusCachePolicy.Compare(IntPtr.Zero, 0, 0, hwndA, true, 7, 8)
+            == AutomationFocusCacheContext.Unavailable,
+            "a newly available GUI focus cannot be paired with an unscoped old result");
+        True(AutomationFocusCachePolicy.Compare(IntPtr.Zero, 0, 0, IntPtr.Zero, false, 0, 0)
+            == AutomationFocusCacheContext.Match,
+            "applications that consistently expose no GUI focus can still use UIA");
+        True(AutomationFocusCachePolicy.Compare(hwndA, 0, 0, hwndA, true, 7, 8)
+            == AutomationFocusCacheContext.Unavailable,
+            "missing request identity does not silently validate a reusable HWND");
+    }
+
+    /// <summary>HWND不一致で破棄したUIA値が元のHWNDへ戻っただけで復活しないことを検証する。</summary>
+    private static void AutomationCacheIsNotRevived()
+    {
+        var tracker = new AutomationFocusCacheContextTracker();
+        var request = new AutomationFocusRequest(7, 3, new IntPtr(40), new IntPtr(50))
+        {
+            GuiFocusThreadId = 5,
+            GuiFocusProcessId = 6
+        };
+        tracker.Apply(request);
+        True(tracker.Observe(new IntPtr(51), true, 5, 6, latestIssuedRequestId: 8)
+            == AutomationFocusCacheContext.Mismatch,
+            "a changed GUI focus discards the applied cache");
+        True(!tracker.CanApply(request with { RequestId = 8 }),
+            "a UIA request already in flight at discard time cannot restore the cache");
+        True(tracker.Observe(new IntPtr(50), true, 5, 6, latestIssuedRequestId: 8)
+            == AutomationFocusCacheContext.Discarded,
+            "returning to the original HWND cannot revive a discarded result");
+        True(tracker.Apply(request with { RequestId = 9 }),
+            "a request started after discard can establish a new cache context");
+        True(tracker.Observe(new IntPtr(50), true, 5, 6, latestIssuedRequestId: 9)
+            == AutomationFocusCacheContext.Match,
+            "only a newly applied UIA result restores cache use");
+    }
+
+    /// <summary>遅延した別HWNDの要求結果を拒否し、現行HWND向けの新しいキャッシュを保つ。</summary>
+    private static void LateOtherContextResultPreservesCache()
+    {
+        var root = new IntPtr(40);
+        var currentHwnd = new IntPtr(50);
+        var otherHwnd = new IntPtr(51);
+        var activeCache = new AutomationFocusCacheContextTracker();
+        activeCache.Apply(new AutomationFocusRequest(20, 3, root, currentHwnd)
+        {
+            GuiFocusThreadId = 5,
+            GuiFocusProcessId = 6
+        });
+
+        var delayedRequest = new AutomationFocusRequest(21, 3, root, otherHwnd)
+        {
+            GuiFocusThreadId = 5,
+            GuiFocusProcessId = 6
+        };
+        var delayedResult = new AutomationFocusResult(delayedRequest,
+            SampleAutomationElement(), AutomationFocusFailure.None, 1, null);
+        True(!AutomationFocusResultPolicy.IsCurrent(delayedResult, 3, root, currentHwnd, 20),
+            "a delayed W016 result cannot be adopted while W014 is current");
+        True(activeCache.Observe(currentHwnd, true, 5, 6, latestIssuedRequestId: 21)
+            == AutomationFocusCacheContext.Match,
+            "rejecting the unrelated result leaves the current W014 cache usable");
+    }
+
+    /// <summary>サンプル1264～1266と1276～1277を模し、世代更新前のフォーカス移動で選択記憶が汚染されないことを検証する。</summary>
+    private static void EarlyGuiFocusChangeDoesNotPoisonSelection()
+    {
+        var root = new IntPtr(100);
+        var excelCell = new IntPtr(104);
+        var transientChild = new IntPtr(106);
+        var cacheContext = AutomationFocusCachePolicy.Compare(excelCell, 20, 30,
+            transientChild, true, 20, 30);
+        True(cacheContext == AutomationFocusCacheContext.Mismatch,
+            "GUI focus may move before WinEvent advances the generation");
+
+        var selections = new SpreadsheetSelectionContextTracker();
+        var initialSelection = selections.Observe(root, excelCell, 20, 30,
+            true, true, true, true, false, false, false, false);
+        True(initialSelection.IsSelectionContext && selections.HasRegistration,
+            "sample 1265 fresh DataItem registers the real W014 selection context");
+
+        // 不一致キャッシュはUnavailableとして扱うため、W016へ誤登録せず既存のW014記憶を保つ。
+        var transientUnknown = selections.Observe(root, transientChild, 20, 30,
+            true, false, false, false, false, false, false, false);
+        True(!transientUnknown.IsSelectionContext && selections.HasRegistration,
+            "sample 1266 stale DataItem cannot replace the W014 selection with W016");
+
+        var returnedFallback = selections.Observe(root, excelCell, 20, 30,
+            true, true, false, false, false, false, false, true);
+        True(returnedFallback.SuppressCaretFallback,
+            "sample 1276 return to W014 suppresses the weak fallback until fresh UIA arrives");
+
+        var unverifiableIdentity = selections.Observe(root, excelCell, 0, 0,
+            false, true, false, false, false, false, false, true);
+        True(unverifiableIdentity.SuppressCaretFallback && selections.HasRegistration,
+            "temporary owner-ID lookup failure preserves the one-entry selection guard");
+
+        var duplicatePolicy = PopupTriggerPolicy.Evaluate(new AppSettings(), true,
+            textInputFocused: false, imeStateChangeEligible: false, targetAvailable: true,
+            ImeState.Off, stateChanged: false, textFocusTransition: false,
+            foregroundWindowActivated: false);
+        True(!duplicatePolicy.ShouldShow,
+            "cached selection memory alone is not permission to show an IME-change popup");
+
+        var imeTransition = PopupTriggerPolicy.Evaluate(new AppSettings(), true,
+            textInputFocused: false, imeStateChangeEligible: true, targetAvailable: true,
+            ImeState.On, stateChanged: true, textFocusTransition: false,
+            foregroundWindowActivated: false);
+        True(imeTransition.ShouldShow && imeTransition.ImeChange,
+            "a fresh confirmed spreadsheet selection still permits an IME-change popup");
+
+        var freshEdit = selections.Observe(root, excelCell, 20, 30,
+            true, true, true, false, true, false, false, false);
+        True(!freshEdit.SuppressCaretFallback && !selections.HasRegistration,
+            "fresh editable UIA on the same HWND overrides remembered cell selection");
     }
 
     /// <summary>ワーカー試験で使う、UIAオブジェクトを含まない編集可能要素の値スナップショット。</summary>
@@ -890,9 +1059,146 @@ internal static class Program
         True(!TextInputFocusClassifier.CanAcceptText(FocusControlKind.SpreadsheetCell, false, null, false, null,
             isKeyboardFocusable: true, hasCurrentCaret: false, hasCurrentGuiFocus: true),
             "selecting or navigating a spreadsheet cell is not editing");
-        True(TextInputFocusClassifier.CanAcceptText(FocusControlKind.SpreadsheetCell, false, null, false, null,
+        var selected = TextInputFocusClassifier.ClassifyObservation(true, FocusControlKind.SpreadsheetCell,
+            false, null, false, null, true, true, true);
+        Equal(InputFocusStatus.NotFocused, selected.Status);
+        Equal(InputFocusEvidence.UiaSpreadsheetSelection, selected.Evidence);
+        True(selected.IsSpreadsheetSelection, "DataItem remains a selection even when Excel exposes a caret");
+        True(!TextInputFocusClassifier.CanAcceptText(FocusControlKind.SpreadsheetCell, false, null, false, null,
             isKeyboardFocusable: true, hasCurrentCaret: true, hasCurrentGuiFocus: true),
-            "an active native caret indicates in-cell editing");
+            "a DataItem caret alone cannot turn selection navigation into a text focus");
+        True(TextInputFocusClassifier.CanAcceptText(FocusControlKind.Edit, false, null, false, null,
+            isKeyboardFocusable: true, hasCurrentCaret: true, hasCurrentGuiFocus: true),
+            "a fresh explicit Edit remains an input target");
+    }
+
+    /// <summary>既知のセル選択へ戻った後、複数回のUIA欠落やイベントが続いても弱いfallbackを抑止する。</summary>
+    private static void SpreadsheetSelectionFallbackRemainsSuppressed()
+    {
+        var tracker = new SpreadsheetSelectionContextTracker();
+        var registered = tracker.Observe(new IntPtr(1), new IntPtr(3), 4, 5,
+            true, true, true, true, false, false, false, false);
+        True(registered.IsSelectionContext && registered.ShouldLog, "fresh DataItem registers the selection context");
+
+        for (var index = 0; index < 5; index++)
+        {
+            var held = tracker.Observe(new IntPtr(1), new IntPtr(3), 4, 5,
+                true, true, false, false, false, false, false, true);
+            True(held.IsSelectionContext && held.SuppressCaretFallback,
+                "same root, HWND identity and related caret keep the known selection suppressed");
+        }
+        True(tracker.HasRegistration, "fallback use does not consume and erase the safety record");
+    }
+
+    /// <summary>同一HWNDのfresh Editを優先し、PID/スレッドが変わったHWND再利用は古い選択記憶から分離する。</summary>
+    private static void SpreadsheetFreshInputAndHwndReuseAreHandled()
+    {
+        var tracker = new SpreadsheetSelectionContextTracker();
+        tracker.Observe(new IntPtr(11), new IntPtr(13), 14, 15,
+            true, true, true, true, false, false, false, false);
+
+        var freshEdit = tracker.Observe(new IntPtr(11), new IntPtr(13), 14, 15,
+            true, true, true, false, true, false, false, false);
+        True(!freshEdit.SuppressCaretFallback && !freshEdit.IsSelectionContext,
+            "a fresh editable UIA result wins over the same-HWND cell selection memory");
+        True(!tracker.HasRegistration,
+            "a same-HWND edit consumes the stale selection memory after fresh UIA confirms editing");
+
+        var editingHwndTracker = new SpreadsheetSelectionContextTracker();
+        editingHwndTracker.Observe(new IntPtr(11), new IntPtr(13), 14, 15,
+            true, true, true, true, false, false, false, false);
+        var differentEditHwnd = editingHwndTracker.Observe(new IntPtr(11), new IntPtr(16), 17, 18,
+            true, true, true, false, true, false, false, false);
+        True(!differentEditHwnd.SuppressCaretFallback && editingHwndTracker.HasRegistration,
+            "an edit in its own child HWND is allowed while the cell selection is retained for return");
+        var returnedSelection = editingHwndTracker.Observe(new IntPtr(11), new IntPtr(13), 14, 15,
+            true, true, false, false, false, false, false, true);
+        True(returnedSelection.SuppressCaretFallback,
+            "returning from a different edit HWND still recognizes the prior selection");
+
+        var reusedTracker = new SpreadsheetSelectionContextTracker();
+        reusedTracker.Observe(new IntPtr(11), new IntPtr(13), 14, 15,
+            true, true, true, true, false, false, false, false);
+        var reused = reusedTracker.Observe(new IntPtr(11), new IntPtr(13), 24, 25,
+            true, true, false, false, false, false, false, true);
+        True(!reused.SuppressCaretFallback && !reusedTracker.HasRegistration,
+            "a reused HWND with a different process/thread identity invalidates the old entry");
+    }
+
+    /// <summary>キャッシュ済みセル選択と一致するfresh UnknownWithCaretは抑止し、Editは優先する。</summary>
+    private static void SpreadsheetUnknownCaretAndFreshEditAreSeparated()
+    {
+        var tracker = new SpreadsheetSelectionContextTracker();
+        tracker.Observe(new IntPtr(21), new IntPtr(23), 24, 25,
+            true, true, true, true, false, false, false, false);
+
+        var unknown = tracker.Observe(new IntPtr(21), new IntPtr(23), 24, 25,
+            true, true, true, false, false, true, false, false);
+        True(unknown.SuppressCaretFallback && unknown.IsSelectionContext,
+            "a fresh Unknown/Pane with caret cannot undo the same known DataItem selection");
+
+        var edit = tracker.Observe(new IntPtr(21), new IntPtr(23), 24, 25,
+            true, true, true, false, true, false, false, false);
+        True(!edit.SuppressCaretFallback && !edit.IsSelectionContext,
+            "a fresh explicit editable element remains authoritative on the same HWND");
+    }
+
+    /// <summary>同じHWND・同型のEdit間でもRuntimeId差分と有効イベントがあれば入力遷移を認める。</summary>
+    private static void SameTypeInputIdentityCreatesTransition()
+    {
+        var tracker = new InputFocusStateTracker();
+        var now = Stopwatch.GetTimestamp();
+        var context = new InputFocusContext(1, new IntPtr(41), new IntPtr(42), new IntPtr(43));
+        var edit = SampleAutomationElement() with
+        {
+            ControlKind = FocusControlKind.Edit,
+            ControlType = "ControlType.Edit",
+            RuntimeIdComparison = AutomationRuntimeIdComparison.Baseline
+        };
+        tracker.Observe(InputFocusStatus.Focused, context, false, true, edit, now);
+
+        var changedIdentity = edit with { RuntimeIdComparison = AutomationRuntimeIdComparison.Changed };
+        var moved = tracker.Observe(new InputFocusObservation(InputFocusStatus.Focused,
+                InputFocusEvidence.UiaInputElement), context with { Generation = 2 },
+            focusEventBelongs: true, automationIsFresh: true, automation: changedIdentity,
+            nowTimestamp: now + 1);
+        True(moved.Transition,
+            "the same Edit class and writable pattern can still identify a different UIA field");
+        True(moved.UiaElementChanged, "RuntimeId comparison contributes only a changed/unavailable state");
+    }
+
+    /// <summary>破棄されたUIA queryの後でも、次の採用結果を前回適用済み要素と比較する。</summary>
+    private static void StaleRuntimeIdQueriesUseAcceptedBaseline()
+    {
+        var accepted = AutomationRuntimeIdPolicy.Compare(null, [1, 10]);
+        var discarded = AutomationRuntimeIdPolicy.Compare(accepted.Next, [2, 20]);
+        Equal(AutomationRuntimeIdComparison.Changed, discarded.Status);
+        // このqueryは古い世代として破棄された想定で、InputFocusStateTrackerには渡さない。
+        var nextQuery = AutomationRuntimeIdPolicy.Compare(discarded.Next, [2, 20]);
+        Equal(AutomationRuntimeIdComparison.Unchanged, nextQuery.Status);
+
+        var tracker = new InputFocusStateTracker();
+        var now = Stopwatch.GetTimestamp();
+        var context = new InputFocusContext(1, new IntPtr(51), new IntPtr(52), new IntPtr(53));
+        var first = SampleAutomationElement() with
+        {
+            ControlType = "ControlType.Edit",
+            ControlKind = FocusControlKind.Edit,
+            RuntimeIdFingerprint = accepted.Next
+        };
+        tracker.Observe(InputFocusStatus.Focused, context, false, true, first, now);
+
+        var nextField = first with
+        {
+            RuntimeIdComparison = nextQuery.Status,
+            RuntimeIdFingerprint = nextQuery.Next
+        };
+        var moved = tracker.Observe(new InputFocusObservation(InputFocusStatus.Focused,
+                InputFocusEvidence.UiaInputElement), context with { Generation = 2 },
+            focusEventBelongs: true, automationIsFresh: true, automation: nextField,
+            nowTimestamp: now + 1);
+        True(moved.Transition && moved.UiaElementChanged,
+            "the newly applied fingerprint is compared with the last applied input element");
     }
 
     /// <summary>文書UIAでは書込可能属性、キーボードフォーカス、キャレット補完を検証する。</summary>
@@ -911,6 +1217,18 @@ internal static class Program
         var decision = PopupTriggerPolicy.Evaluate(settings, true, false, true, ImeState.On,
             stateChanged: true, textFocusTransition: true, foregroundWindowActivated: false);
         True(!decision.ShouldShow, "same-window buttons and menus must not trigger a popup");
+
+        decision = PopupTriggerPolicy.Evaluate(settings, true,
+            textInputFocused: false, imeStateChangeEligible: true, targetAvailable: true,
+            ImeState.On, stateChanged: true, textFocusTransition: false, foregroundWindowActivated: false);
+        True(decision.ShouldShow && decision.ImeChange && !decision.TextFocus,
+            "a confirmed spreadsheet selection retains IME-state-change display without becoming text focus");
+
+        decision = PopupTriggerPolicy.Evaluate(settings, true,
+            textInputFocused: false, imeStateChangeEligible: false, targetAvailable: true,
+            ImeState.On, stateChanged: true, textFocusTransition: false, foregroundWindowActivated: false);
+        True(!decision.ShouldShow,
+            "buttons and other non-input controls do not inherit spreadsheet-only IME eligibility");
 
         decision = PopupTriggerPolicy.Evaluate(settings, true, true, true, ImeState.Unknown,
             stateChanged: true, textFocusTransition: true, foregroundWindowActivated: true);
@@ -946,6 +1264,10 @@ internal static class Program
             Equal(previousLine, File.ReadAllText(path + ".1", System.Text.Encoding.UTF8));
             var current = File.ReadAllText(path, System.Text.Encoding.UTF8);
             True(current.Contains("LOG_ROTATED", StringComparison.Ordinal), "new log must identify the rotation");
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            True(current.Contains("LogSeq=ROTATION", StringComparison.Ordinal),
+                "rotation metadata must be explicitly outside the numeric sequence");
+#endif
             True(current.Contains("latest", StringComparison.Ordinal), "latest diagnostic must not be dropped");
             True(new FileInfo(path).Length <= 128, "new log should stay below its configured bound");
         }
@@ -1186,6 +1508,12 @@ internal static class Program
         var eventOnly = sameElementTracker.Observe(InputFocusStatus.Focused,
             context with { Generation = 2 }, true, true, edit, now + 1);
         True(!eventOnly.Transition, "a WinEvent with unchanged confirmed UIA focus is insufficient");
+        var enterCommit = PopupTriggerPolicy.Evaluate(new AppSettings(), true,
+            textInputFocused: eventOnly.Confirmed == InputFocusStatus.Focused,
+            targetAvailable: true, state: ImeState.On, stateChanged: false,
+            textFocusTransition: eventOnly.Transition, foregroundWindowActivated: false);
+        True(!enterCommit.ShouldShow,
+            "an Enter-like commit with unchanged IME state and same input target is not an independent trigger");
 
         var changedElementTracker = new InputFocusStateTracker();
         changedElementTracker.Observe(InputFocusStatus.Focused, context, false, true, edit, now);
@@ -1204,6 +1532,267 @@ internal static class Program
             context with { Generation = 2 }, false, true, newInput, now + 3);
         True(confirmedMove.Transition, "a fresh changed input element validates the focus event");
         Equal(InputFocusTransitionReason.FocusEventAndUiaElementChanged, confirmedMove.Reason);
+    }
+
+    /// <summary>fallback受入れ直後の同一前面・GUIコンテキストにおける新鮮UIA追認を二重表示にしない。</summary>
+    private static void FreshUiaDoesNotRepeatFallbackTransition()
+    {
+        var tracker = new InputFocusStateTracker();
+        var now = Stopwatch.GetTimestamp();
+        var priorContext = new InputFocusContext(3, new IntPtr(30), new IntPtr(31),
+            new IntPtr(32), new IntPtr(30));
+        tracker.Observe(InputFocusStatus.Focused, priorContext, false, true,
+            SampleAutomationElement() with { Window = new IntPtr(32) }, now);
+        var fallbackContext = priorContext with { Target = new IntPtr(33) };
+        var fallback = new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.CaretFallback);
+        var first = tracker.Observe(fallback, fallbackContext, false, false,
+            AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now + 1);
+        True(first.Transition, "a context entry can use the existing caret fallback");
+
+        var returnedTargetContext = fallbackContext with { Target = new IntPtr(34) };
+        var freshUnknown = new AutomationFocusElement(true, new IntPtr(33), "UIAutomationFocusedElement",
+            "ControlType.Pane", FocusControlKind.Unknown, false, null, false, null, false);
+        var confirmation = tracker.Observe(
+            new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.UiaUnknownWithCaret),
+            returnedTargetContext, false, true, freshUnknown, now + 2);
+        True(!confirmation.Transition, "fresh unknown UIA on the same foreground GUI context is only confirmation");
+        Equal(InputFocusTransitionReason.DuplicateFallbackConfirmationSuppressed, confirmation.Reason);
+
+        var changedField = returnedTargetContext with { Target = new IntPtr(35) };
+        var eventAndElementChange = tracker.Observe(
+            new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.UiaInputElement),
+            changedField, true, true, SampleAutomationElement() with { Window = new IntPtr(35) }, now + 3);
+        True(eventAndElementChange.Transition,
+            "a later fresh explicit input element and correlated focus event can still represent another field");
+    }
+
+    /// <summary>同一コンテキストのUIA一時欠落が、キャレットだけで確認済み入力不可を覆さないことを検証する。</summary>
+    private static void UiaLossDoesNotRegainFocusFromCaretAlone()
+    {
+        var tracker = new InputFocusStateTracker();
+        var context = new InputFocusContext(1, new IntPtr(60), new IntPtr(61), new IntPtr(62));
+        var now = Stopwatch.GetTimestamp();
+        var readOnlyDocument = SampleAutomationElement() with
+        {
+            ControlType = "ControlType.Document",
+            ControlKind = FocusControlKind.Document,
+            HasValuePattern = false,
+            ValueIsReadOnly = null,
+            HasTextPattern = true,
+            TextIsReadOnly = true
+        };
+        var notFocused = tracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            readOnlyDocument, now);
+        Equal(InputFocusStatus.NotFocused, notFocused.Confirmed);
+
+        var fallback = new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.CaretFallback);
+        for (var index = 1; index <= 4; index++)
+        {
+            var held = tracker.Observe(fallback, context, false, false,
+                AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now + index);
+            Equal(InputFocusStatus.Focused, held.Observed);
+            Equal(InputFocusEvidence.CaretFallback, held.Evidence);
+            Equal(InputFocusStatus.NotFocused, held.PreviousConfirmed);
+            Equal(InputFocusStatus.NotFocused, held.Confirmed);
+            True(!held.Transition, "same-context UIA loss and caret alone cannot create a focus transition");
+            Equal(InputFocusStateUpdateReason.FallbackPreservedPriorState, held.StateUpdateReason);
+            var popup = PopupTriggerPolicy.Evaluate(new AppSettings(), true,
+                held.Confirmed == InputFocusStatus.Focused, true, ImeState.On,
+                stateChanged: false, textFocusTransition: held.Transition, foregroundWindowActivated: false);
+            True(!popup.ShouldShow, "raw caret fallback does not reach the text-focus display policy");
+        }
+
+        var recovered = tracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            readOnlyDocument, now + 5);
+        Equal(InputFocusStatus.NotFocused, recovered.Confirmed);
+        True(!recovered.Transition, "the read-only UIA result resumes without a transition");
+    }
+
+    /// <summary>UIA欠落中は確認済みFocusedも維持し、同じ入力中に再表示を要求しないことを検証する。</summary>
+    private static void UiaLossPreservesFocusedState()
+    {
+        var tracker = new InputFocusStateTracker();
+        var context = new InputFocusContext(1, new IntPtr(70), new IntPtr(71), new IntPtr(72));
+        var now = Stopwatch.GetTimestamp();
+        tracker.Observe(InputFocusStatus.Focused, context, false, true, SampleAutomationElement(), now);
+        var fallback = new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.CaretFallback);
+        var held = tracker.Observe(fallback, context, false, false,
+            AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now + 1);
+        Equal(InputFocusStatus.Focused, held.PreviousConfirmed);
+        Equal(InputFocusStatus.Focused, held.Confirmed);
+        True(!held.Transition, "a fallback in an already-focused context is not a new entry");
+        Equal(InputFocusStateUpdateReason.FallbackPreservedPriorState, held.StateUpdateReason);
+        var popup = PopupTriggerPolicy.Evaluate(new AppSettings(), true,
+            held.Confirmed == InputFocusStatus.Focused, true, ImeState.On,
+            stateChanged: true, textFocusTransition: held.Transition, foregroundWindowActivated: false);
+        True(popup.ShouldShow && popup.ImeChange,
+            "an IME state change remains visible while the confirmed input focus is retained");
+    }
+
+    /// <summary>既知の入力不可から、現世代の前面フォーカスイベントとキャレットで再入力を確認できることを検証する。</summary>
+    private static void CurrentFocusEventConfirmsCaretFallback()
+    {
+        var tracker = new InputFocusStateTracker();
+        var context = new InputFocusContext(1, new IntPtr(80), new IntPtr(81), new IntPtr(82));
+        var now = Stopwatch.GetTimestamp();
+        var nonText = SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl };
+        tracker.Observe(InputFocusStatus.NotFocused, context, false, true, nonText, now);
+
+        var nextGeneration = context with { Generation = 2 };
+        var fallback = new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.CaretFallback);
+        var regained = tracker.Observe(fallback, nextGeneration, true, false,
+            AutomationFocusElement.Unavailable("AwaitingCurrentGeneration"), now + 1);
+        True(regained.Transition, "a current event plus current caret can confirm same-context input entry");
+        Equal(InputFocusStatus.Focused, regained.Confirmed);
+        Equal(InputFocusStateUpdateReason.FallbackAcceptedForFocusEvent, regained.StateUpdateReason);
+        Equal(InputFocusTransitionReason.FocusEventAndConfirmedFocusRegained, regained.Reason);
+    }
+
+    /// <summary>古いイベントと入力開始を裏付けない内部イベントが代替根拠を確定しないことを検証する。</summary>
+    private static void StaleFocusEventCannotConfirmCaretFallback()
+    {
+        var context = new InputFocusContext(1, new IntPtr(90), new IntPtr(91), new IntPtr(92));
+        var fallback = new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.CaretFallback);
+        var unavailable = AutomationFocusElement.Unavailable("NoCurrentAutomationResult");
+        var now = Stopwatch.GetTimestamp();
+
+        var staleTracker = new InputFocusStateTracker();
+        staleTracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl }, now);
+        staleTracker.Observe(InputFocusStatus.Unknown, context with { Generation = 2 }, true, false,
+            unavailable, now + 1);
+        var expired = staleTracker.Observe(fallback, context with { Generation = 2 }, false, false,
+            unavailable, now + Stopwatch.Frequency);
+        Equal(InputFocusStatus.NotFocused, expired.Confirmed);
+        True(!expired.Transition, "an event older than the retention window is discarded");
+
+        var internalEventTracker = new InputFocusStateTracker();
+        internalEventTracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl }, now);
+        var internalEvent = internalEventTracker.Observe(fallback, context, true, false,
+            unavailable, now + 1);
+        Equal(InputFocusStatus.NotFocused, internalEvent.Confirmed);
+        True(!internalEvent.Transition, "an event without a new focus generation is not accepted as input entry");
+
+        var unrelatedEventTracker = new InputFocusStateTracker();
+        unrelatedEventTracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl }, now);
+        var unrelatedEventIsRejected = InputFocusStateTracker.CanConfirmFocusEvent(
+            belongsToForeground: true, caretBelongsToForeground: true,
+            matchesGuiFocus: false, matchesCaret: false);
+        True(!unrelatedEventIsRejected,
+            "a foreground event unrelated to the current GUI focus and caret is not corroborating evidence");
+        var unrelatedEvent = unrelatedEventTracker.Observe(fallback, context with { Generation = 2 },
+            unrelatedEventIsRejected, false, unavailable, now + 1);
+        Equal(InputFocusStatus.NotFocused, unrelatedEvent.Confirmed);
+        True(!unrelatedEvent.Transition, "an unrelated internal foreground event cannot confirm input entry");
+    }
+
+    /// <summary>強いUIA復帰が保留中の既知フォーカス喪失を消費し、後着イベントで再表示しないことを検証する。</summary>
+    private static void StrongUiaRecoveryConsumesPendingFocusLoss()
+    {
+        var tracker = new InputFocusStateTracker();
+        var context = new InputFocusContext(1, new IntPtr(110), new IntPtr(111), new IntPtr(112));
+        var now = Stopwatch.GetTimestamp();
+        var nonText = SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl };
+        tracker.Observe(InputFocusStatus.NotFocused, context, false, true, nonText, now);
+
+        var nextGeneration = context with { Generation = 2 };
+        tracker.Observe(InputFocusStatus.Unknown, nextGeneration, false, false,
+            AutomationFocusElement.Unavailable("AwaitingCurrentGeneration"), now + 1);
+        var recovered = tracker.Observe(InputFocusStatus.Focused, nextGeneration, false, true,
+            SampleAutomationElement(), now + 2);
+        True(recovered.Transition, "fresh writable UIA confirms the real input entry");
+        Equal(InputFocusStatus.Focused, recovered.Confirmed);
+
+        var laterEvent = tracker.Observe(
+            new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.CaretFallback),
+            nextGeneration, true, false, AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now + 3);
+        True(!laterEvent.Transition, "a later event cannot replay an already-confirmed focus entry");
+        Equal(InputFocusStatus.Focused, laterEvent.Confirmed);
+    }
+
+    /// <summary>新鮮UIAのUnknown要素に対する既存キャレット補完を一時欠落扱いで止めないことを検証する。</summary>
+    private static void FreshUnknownUiaKeepsCaretFallback()
+    {
+        var observation = TextInputFocusClassifier.ClassifyObservation(true,
+            FocusControlKind.Unknown, false, null, false, null, false, true, true);
+        Equal(InputFocusStatus.Focused, observation.Status);
+        Equal(InputFocusEvidence.UiaUnknownWithCaret, observation.Evidence);
+
+        var tracker = new InputFocusStateTracker();
+        var context = new InputFocusContext(1, new IntPtr(120), new IntPtr(121), new IntPtr(122));
+        var now = Stopwatch.GetTimestamp();
+        var unknownElement = SampleAutomationElement() with
+        {
+            ControlKind = FocusControlKind.Unknown,
+            ControlType = "ControlType.Custom"
+        };
+        tracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl }, now);
+        var result = tracker.Observe(observation, context, false, true, unknownElement, now + 1);
+        True(result.Transition,
+            "a fresh UIA observation with an unknown control type and current caret retains existing fallback behavior");
+
+        var guiOnlyObservation = TextInputFocusClassifier.ClassifyObservation(true,
+            FocusControlKind.Unknown, false, null, false, null, true, false, true);
+        Equal(InputFocusStatus.Focused, guiOnlyObservation.Status);
+        Equal(InputFocusEvidence.UiaUnknownWithGuiFocus, guiOnlyObservation.Evidence);
+        var guiTracker = new InputFocusStateTracker();
+        guiTracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl }, now);
+        var guiResult = guiTracker.Observe(guiOnlyObservation, context, false, true,
+            unknownElement, now + 1);
+        True(guiResult.Transition,
+            "fresh UIA keyboard-focus evidence plus current GUI focus retains the existing fallback");
+
+        var unavailableGuiTracker = new InputFocusStateTracker();
+        unavailableGuiTracker.Observe(InputFocusStatus.NotFocused, context, false, true,
+            SampleAutomationElement() with { ControlKind = FocusControlKind.NonTextControl }, now);
+        var unavailableGuiFallback = unavailableGuiTracker.Observe(
+            new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.GuiFocusFallback),
+            context, false, false, AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now + 1);
+        Equal(InputFocusStatus.NotFocused, unavailableGuiFallback.Confirmed);
+        True(!unavailableGuiFallback.Transition,
+            "GUI fallback from an unavailable UIA result alone cannot replace confirmed NotFocused");
+    }
+
+    /// <summary>起動・前面コンテキスト進入時の恒常的UIA利用不能と、情報不足からのUIA回復を検証する。</summary>
+    private static void FallbackContextEntryAndUiaRecoveryWork()
+    {
+        var tracker = new InputFocusStateTracker();
+        var firstContext = new InputFocusContext(1, new IntPtr(100), new IntPtr(101), new IntPtr(102));
+        var now = Stopwatch.GetTimestamp();
+        var fallback = new InputFocusObservation(InputFocusStatus.Focused, InputFocusEvidence.CaretFallback);
+        var startup = tracker.Observe(fallback, firstContext, false, false,
+            AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now);
+        True(startup.Transition, "startup context entry accepts current caret evidence when UIA is unavailable");
+        Equal(InputFocusStateUpdateReason.FallbackAcceptedForContextEntry, startup.StateUpdateReason);
+
+        var ongoing = tracker.Observe(fallback, firstContext, false, false,
+            AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now + 1);
+        True(!ongoing.Transition, "permanently unavailable UIA does not cause repeated display in the same context");
+        Equal(InputFocusStatus.Focused, ongoing.Confirmed);
+
+        var nextContext = firstContext with
+        {
+            ForegroundWindow = new IntPtr(103),
+            ForegroundRoot = new IntPtr(104),
+            GuiFocus = new IntPtr(105),
+            Generation = 2
+        };
+        var foregroundEntry = tracker.Observe(fallback, nextContext, false, false,
+            AutomationFocusElement.Unavailable("NoCurrentAutomationResult"), now + 2);
+        True(foregroundEntry.Transition, "a real foreground and GUI focus change opens a new input context");
+
+        var unknownTracker = new InputFocusStateTracker();
+        var unknown = unknownTracker.Observe(InputFocusStatus.Unknown, firstContext, false, false,
+            AutomationFocusElement.Unavailable("NoFocusedElement"), now);
+        Equal(InputFocusStatus.Unknown, unknown.Confirmed);
+        var recovered = unknownTracker.Observe(InputFocusStatus.Focused, firstContext, false, true,
+            SampleAutomationElement(), now + 1);
+        True(recovered.Transition, "a fresh writable UIA result can recover from Unknown");
+        Equal(InputFocusStatus.Focused, recovered.Confirmed);
     }
 
     /// <summary>Unknown中はIME表示を抑止しつつ、状態変化を再検証後に評価できるようにする。</summary>
@@ -1249,6 +1838,22 @@ internal static class Program
             "an invalid file path should be reported as a contained failure");
     }
 
+    /// <summary>ビルド構成に応じて診断専用のID管理・イベント・採番型が含まれるか確認する。</summary>
+    private static void DiagnosticSupportTypesMatchBuildFlavor()
+    {
+        var assembly = typeof(ImeMonitor).Assembly;
+        var identitiesPresent = assembly.GetType("IMESign.DiagnosticWindowIdentity") is not null;
+        var eventsPresent = assembly.GetType("IMESign.DiagnosticWinEventBuffer") is not null;
+        var sequencerPresent = assembly.GetType("IMESign.DiagnosticLogQueueWriter") is not null;
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        True(identitiesPresent && eventsPresent && sequencerPresent,
+            "diagnostic build must contain its explicitly enabled instrumentation types");
+#else
+        True(!identitiesPresent && !eventsPresent && !sequencerPresent,
+            "standard build must not contain diagnostic-only instrumentation types");
+#endif
+    }
+
 #if IMESIGN_ENABLE_DIAGNOSTICS
     /// <summary>描画購読を置換・抑止・終了したとき静的イベントから解除する。</summary>
     /// <summary>RuntimeIdが変化・一致・未取得の各状態を混同しないことを確認する。</summary>
@@ -1262,22 +1867,22 @@ internal static class Program
         Equal(AutomationRuntimeIdComparison.Changed, changed.Status);
         var unavailable = AutomationRuntimeIdPolicy.Compare(changed.Next, null);
         Equal(AutomationRuntimeIdComparison.Unavailable, unavailable.Status);
-        Equal<int[]?>(null, unavailable.Next);
+        Equal<AutomationRuntimeIdFingerprint?>(null, unavailable.Next);
         var oversized = AutomationRuntimeIdPolicy.Compare(changed.Next,
             Enumerable.Range(0, AutomationRuntimeIdPolicy.MaximumComponents + 1).ToArray());
         Equal(AutomationRuntimeIdComparison.Unavailable, oversized.Status);
-        Equal<int[]?>(null, oversized.Next);
+        Equal<AutomationRuntimeIdFingerprint?>(null, oversized.Next);
     }
 
-    /// <summary>診断メタデータの差だけでUIA再評価要求が増えないことを確認する。</summary>
-    private static void RuntimeIdStatusDoesNotAffectEvaluation()
+    /// <summary>同じRuntimeIdは再評価せず、実際の要素識別子変化はUIA再評価へ反映する。</summary>
+    private static void RuntimeIdChangeAffectsEvaluation()
     {
         var first = new AutomationFocusElement(true, new IntPtr(10), "Test", "Edit",
             FocusControlKind.Edit, true, false, false, null, true)
         { RuntimeIdComparison = AutomationRuntimeIdComparison.Baseline };
         var sameElement = first with { RuntimeIdComparison = AutomationRuntimeIdComparison.Changed };
-        True(!ImeSchedulingPolicy.IsNewUiaResult(9, sameElement, 9, first),
-            "diagnostic-only RuntimeId status must not affect functional reevaluation");
+        True(ImeSchedulingPolicy.IsNewUiaResult(9, sameElement, 9, first),
+            "a changed transient element identity must schedule the current focus reevaluation");
     }
 
     /// <summary>HWND関係が判定不能な場合に、別Rootという不一致へ誤分類しないことを確認する。</summary>
@@ -1294,6 +1899,80 @@ internal static class Program
         Equal(DiagnosticWindowRelation.Unknown,
             DiagnosticWindowRelationPolicy.Classify(true, false, false, false, false));
     }
+
+#if IMESIGN_ENABLE_DIAGNOSTICS
+    /// <summary>既知クラスだけを記録し、未知の文字列や個人情報風文字列を固定値に置換する。</summary>
+    private static void DiagnosticClassNamesUseAllowlist()
+    {
+        Equal("_WwG", DiagnosticWindowIdentity.FilterClassName("_WwG"));
+        Equal("EXCEL7", DiagnosticWindowIdentity.FilterClassName("EXCEL7"));
+        Equal("Other", DiagnosticWindowIdentity.FilterClassName("CustomerDocumentWindow"));
+        Equal("Other", DiagnosticWindowIdentity.FilterClassName("private-user@example.test"));
+        Equal("Other", DiagnosticWindowIdentity.FilterClassName(null));
+    }
+
+    /// <summary>同一HWNDの並行別名が一致し、登録上限後は件数と世代を制限する。</summary>
+    private static void DiagnosticWindowAliasesAreStableAndBounded()
+    {
+        var identities = new DiagnosticWindowIdentity();
+        var aliases = new string[32];
+        Parallel.For(0, aliases.Length, index =>
+            aliases[index] = identities.Get(new IntPtr(0x1234), false).Id);
+        True(aliases.All(alias => alias == aliases[0]), "concurrent reads must return one stable alias");
+
+        for (var index = 1; index <= DiagnosticWindowIdentity.Capacity; index++)
+        {
+            _ = identities.Get(new IntPtr(0x1234), false);
+            _ = identities.Get(new IntPtr(0x2000 + index), false);
+        }
+        Equal(aliases[0], identities.Get(new IntPtr(0x1234), false).Id);
+        var snapshot = identities.Snapshot();
+        Equal(DiagnosticWindowIdentity.Capacity, snapshot.Count);
+        True(snapshot.EvictedCount > 0, "bounded registry must report evictions");
+        True(snapshot.Generation > 0, "evictions must advance the registry generation");
+    }
+
+    /// <summary>イベントバッファ満杯時に新規行を捨て、破棄総数を次回サンプルへ返す。</summary>
+    private static void DiagnosticWinEventBufferIsBounded()
+    {
+        var buffer = new DiagnosticWinEventBuffer();
+        for (var index = 1; index <= DiagnosticWinEventBuffer.Capacity; index++)
+            True(buffer.TryAdd(index, 0x8005, new IntPtr(index), -4, 0, 1, (uint)index, index),
+                "event should fit before capacity");
+        True(!buffer.TryAdd(DiagnosticWinEventBuffer.Capacity + 1, 0x8005, IntPtr.Zero,
+            -4, 0, 1, 257, 257), "full buffer must reject without waiting");
+
+        var drained = new DiagnosticWinEvent[DiagnosticWinEventBuffer.Capacity];
+        var result = buffer.DrainTo(drained);
+        Equal(DiagnosticWinEventBuffer.Capacity, result.Count);
+        Equal(1L, result.DroppedTotal);
+        Equal(1L, drained[0].EventId);
+        Equal((long)DiagnosticWinEventBuffer.Capacity, drained[^1].EventId);
+    }
+
+    /// <summary>受理行だけを連番化し、キュー満杯後の累積欠落数を次行へ載せる。</summary>
+    private static void DiagnosticLogSequenceTracksAcceptedRows()
+    {
+        using var queue = new BlockingCollection<string>(1);
+        var writer = new DiagnosticLogQueueWriter("test-run");
+        True(writer.TryEnqueue(queue, "time\tFIRST\tValue=1\n"), "first row should be accepted");
+        True(!writer.TryEnqueue(queue, "time\tDROPPED\tValue=2\n"), "full queue should not wait");
+        var first = queue.Take();
+        True(first.Contains("LogSeq=1", StringComparison.Ordinal), "first accepted row should use sequence one");
+        True(writer.TryEnqueue(queue, "time\tTHIRD\tValue=3\n"), "row should fit after drain");
+        var third = queue.Take();
+        True(third.Contains("LogSeq=2", StringComparison.Ordinal), "rejected row must not consume a sequence");
+        True(third.Contains("DroppedBefore=1", StringComparison.Ordinal), "next row must expose the dropped row");
+        var snapshot = writer.Snapshot();
+        Equal(2L, snapshot.Sequence);
+        Equal(1L, snapshot.Dropped);
+        var finalNotice = writer.CreateFinalDropNotice(snapshot.Dropped);
+        True(finalNotice is not null && finalNotice.Contains("LogSeq=3", StringComparison.Ordinal),
+            "final drop notice should continue the accepted sequence");
+        True(finalNotice!.Contains("DroppedBefore=1", StringComparison.Ordinal),
+            "final notice should expose losses even without a later queue row");
+    }
+#endif
 
     /// <summary>既存遷移条件と同じ優先順で、診断理由が入力状態・対象・WinEventを示す。</summary>
 

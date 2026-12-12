@@ -97,10 +97,24 @@ internal static class ImeSchedulingPolicy
     /// <summary>連続するIME照会失敗が3回以上なら短周期監視を停止する。</summary>
     public static bool ShouldPauseForFailures(int consecutiveFailures) => consecutiveFailures >= 3;
 
-    /// <summary>世代内のUIA結果が前回と同じ場合は評価を省き、異なる有効結果は再評価する。</summary>
+    /// <summary>世代内のUIA意味属性とRuntimeIdが前回と同じ場合は評価を省く。</summary>
     public static bool IsNewUiaResult(long generation, AutomationFocusElement element,
         long previousGeneration, AutomationFocusElement previousElement) =>
-        generation != previousGeneration || !HasSameFocusSemantics(element, previousElement);
+        generation != previousGeneration || RuntimeIdentityChanged(element, previousElement)
+        || !HasSameFocusSemantics(element, previousElement);
+
+    /// <summary>最新の採用済み要素と比較し、未採用のUIA queryによる比較状態の揺れを除外する。</summary>
+    /// <param name="element">今回採用候補のUIA要素。</param>
+    /// <param name="previousElement">直前に採用済みのUIA要素。</param>
+    /// <returns>採用済みIDと異なる場合true。</returns>
+    private static bool RuntimeIdentityChanged(AutomationFocusElement element,
+        AutomationFocusElement previousElement)
+    {
+        if (element.RuntimeIdFingerprint is { } current
+            && previousElement.RuntimeIdFingerprint is { } previous)
+            return current != previous;
+        return element.RuntimeIdComparison == AutomationRuntimeIdComparison.Changed;
+    }
 
     /// <summary>UIA診断メタデータを除いた入力判定用の要素情報だけを比較する。</summary>
     private static bool HasSameFocusSemantics(AutomationFocusElement left, AutomationFocusElement right) =>
@@ -109,6 +123,19 @@ internal static class ImeSchedulingPolicy
         && left.HasValuePattern == right.HasValuePattern && left.ValueIsReadOnly == right.ValueIsReadOnly
         && left.HasTextPattern == right.HasTextPattern && left.TextIsReadOnly == right.TextIsReadOnly
         && left.IsKeyboardFocusable == right.IsKeyboardFocusable;
+
+    /// <summary>採用済みUIA要素との要約値を優先し、未採用queryの差を機能遷移へ混ぜない。</summary>
+    /// <param name="current">今回の新鮮なUIA要素。</param>
+    /// <param name="previous">直前に採用したUIA要素。</param>
+    /// <returns>同じ意味属性でRuntimeIdだけが変わった場合true。</returns>
+    private static bool HasRuntimeIdentityChanged(AutomationFocusElement current,
+        AutomationFocusElement previous)
+    {
+        if (current.RuntimeIdFingerprint is { } currentFingerprint
+            && previous.RuntimeIdFingerprint is { } previousFingerprint)
+            return currentFingerprint != previousFingerprint;
+        return current.RuntimeIdComparison == AutomationRuntimeIdComparison.Changed;
+    }
 
     /// <summary>UIA再評価の連鎖を止め、世代・Root・GUIフォーカス・キャッシュ変化時だけ新しい要求を許可する。</summary>
     public static bool ShouldRequestUia(ImeEvaluationTrigger trigger, bool rootPresent,
@@ -217,10 +244,10 @@ internal sealed class ImeMonitor : IDisposable
     private readonly DispatcherTimer _fastImeTimer;
     private readonly WinEventDelegate _callback;
     private readonly AutomationFocusWorker _automationWorker;
+    // MTA UIAワーカーだけが読み書きする。生ID配列を保持せず、直近queryとの比較用要約だけを保持する。
+    private AutomationRuntimeIdFingerprint? _previousQueriedRuntimeIdFingerprint;
 #if IMESIGN_ENABLE_DIAGNOSTICS
     private readonly object _eventSync = new();
-    // MTA UIAワーカーだけが読み書きする。最大64要素の直近RuntimeIdを比較用に保持し、値はログへ出さない。
-    private int[]? _previousQueriedRuntimeId;
     private long _nextEventId;
     private long _nextSampleId;
     private long _nextDisplayId;
@@ -262,6 +289,9 @@ internal sealed class ImeMonitor : IDisposable
     private ImeStateReadResult _lastImeQueryResult = new(ImeState.Unknown, ImeStateFailure.NoTargetWindow);
 #if IMESIGN_ENABLE_DIAGNOSTICS
     private readonly long[] _evaluationCounts = new long[4];
+    private readonly DiagnosticWinEventBuffer _diagnosticWinEvents = new();
+    private readonly DiagnosticWinEvent[] _diagnosticEventDrain = new DiagnosticWinEvent[DiagnosticWinEventBuffer.Capacity];
+    private readonly DiagnosticWindowIdentity _diagnosticWindowIdentity = new();
     private readonly long[] _uiaRequestCounts = new long[3];
     private readonly long[] _imeQueryCounts = new long[4];
     private long _coalescedEventCount;
@@ -272,11 +302,13 @@ internal sealed class ImeMonitor : IDisposable
     private long _uiaReevaluationCount;
     private long _fastImeSkipCount;
     private long _fastImeTransitionCount;
+    private long _reportedWinEventDrops;
 #endif
     private long _currentDisplayId;
     private AutomationFocusElement _automationFocus = AutomationFocusElement.Unavailable("NoFocusedElement");
     private long _automationFocusGeneration = -1;
     private IntPtr _automationFocusRoot;
+    private readonly AutomationFocusCacheContextTracker _automationFocusCacheContext = new();
     private long _automationFocusReceivedTimestamp;
     private long _lastAppliedAutomationRequestId;
 #if IMESIGN_ENABLE_DIAGNOSTICS
@@ -285,6 +317,7 @@ internal sealed class ImeMonitor : IDisposable
     private long _automationFocusAppliedTimestamp;
     private long _lastAutomationRequestTimestamp;
     private long _lastLoggedAutomationExpiryRequestId;
+    private long _lastLoggedAutomationContextUnavailableRequestId;
 #endif
     private long _lastLoggedAutomationTimeoutRequestId;
     private long _nextAutomationRequestId;
@@ -302,6 +335,7 @@ internal sealed class ImeMonitor : IDisposable
     private bool _foregroundEvent;
     private IntPtr _foregroundEventWindow;
     private IntPtr _lastForegroundRoot;
+    private readonly SpreadsheetSelectionContextTracker _spreadsheetSelectionTracker = new();
     private volatile bool _disposed;
     private DateTimeOffset _lastSampleLog = DateTimeOffset.MinValue;
 
@@ -404,35 +438,38 @@ internal sealed class ImeMonitor : IDisposable
         {
             Interlocked.Increment(ref _focusGeneration);
 #if IMESIGN_ENABLE_DIAGNOSTICS
-            RecordEvent(true, hwnd, "Foreground");
+            RecordEvent(eventType, hwnd, idObject, idChild, eventThread, eventTime, true);
 #else
             _foregroundEvent = true;
             _foregroundEventWindow = hwnd;
 #endif
-            DiagnosticLog.Write("WINEVENT_FOREGROUND", $"WindowPresent={hwnd != IntPtr.Zero}");
         }
         else if (eventType == EventObjectFocus)
         {
             Interlocked.Increment(ref _focusGeneration);
 #if IMESIGN_ENABLE_DIAGNOSTICS
-            RecordEvent(false, hwnd, "Focus");
+            RecordEvent(eventType, hwnd, idObject, idChild, eventThread, eventTime, false);
 #else
             _focusEvent = true;
             _focusEventWindow = hwnd;
 #endif
             _lastFocusWindow = hwnd;
             _lastFocusTimestamp = Environment.TickCount64;
-            DiagnosticLog.Write("WINEVENT_FOCUS", $"WindowPresent={hwnd != IntPtr.Zero}");
         }
         if (!_disposed) QueueExtraEvaluation(ImeEvaluationTrigger.WinEvent);
     }
 
 #if IMESIGN_ENABLE_DIAGNOSTICS
     /// <summary>イベント集約の先頭・末尾時刻とIDを保持し、表示原因とは断定せず計測する。</summary>
-    /// <param name="foreground">前面変更イベントならtrue。</param>
+    /// <param name="eventType">WinEventの種別。</param>
     /// <param name="hwnd">対象HWND。記録は有無だけに限定する。</param>
-    /// <param name="kind">固定イベント分類。</param>
-    private void RecordEvent(bool foreground, IntPtr hwnd, string kind)
+    /// <param name="idObject">アクセシビリティObject ID。</param>
+    /// <param name="idChild">アクセシビリティChild ID。</param>
+    /// <param name="eventThread">イベント通知元スレッド。</param>
+    /// <param name="eventTime">OSイベント時刻。</param>
+    /// <param name="foreground">前面変更イベントならtrue。</param>
+    private void RecordEvent(uint eventType, IntPtr hwnd, int idObject, int idChild,
+        uint eventThread, uint eventTime, bool foreground)
     {
         var eventId = Interlocked.Increment(ref _nextEventId);
         var timestamp = Stopwatch.GetTimestamp();
@@ -450,9 +487,10 @@ internal sealed class ImeMonitor : IDisposable
                 _focusEvent = true;
                 _focusEventWindow = hwnd;
             }
+            // 集約状態と明細リングを同じロック境界で更新し、どのサンプルに属するイベントかずれないようにする。
+            _diagnosticWinEvents.TryAdd(eventId, eventType, hwnd, idObject, idChild,
+                eventThread, eventTime, timestamp);
         }
-        DiagnosticLog.WriteMetric("EVENT_DETECTED", eventId, 0, 0, 0, timestamp, timestamp,
-            $"Kind={kind} WindowPresent={hwnd != IntPtr.Zero}");
     }
 #endif
 
@@ -593,7 +631,7 @@ internal sealed class ImeMonitor : IDisposable
         var queriedTarget = _fastImeTarget;
         var foreground = SafeGetForegroundWindow(out _);
         var root = GetRootOwner(foreground);
-        var (guiFocus, caret, _) = GetGuiFocus(foreground);
+        var (guiFocus, caret, guiFocusResult) = GetGuiFocus(foreground);
         if (generation != _fastImeGeneration)
         { PauseFastIme(FastImePollingPauseReason.FocusGenerationChanged); return; }
         if (root != _fastImeRoot || guiFocus != _fastImeGuiFocus || caret != _fastImeCaret
@@ -601,6 +639,25 @@ internal sealed class ImeMonitor : IDisposable
             || _automationFocusRoot != root
             || Stopwatch.GetElapsedTime(_automationFocusReceivedTimestamp) > TimeSpan.FromMilliseconds(750))
         { PauseFastIme(FastImePollingPauseReason.TargetNotConfirmed); return; }
+        if (guiFocus != IntPtr.Zero)
+        {
+            // 高速照会の対象は増やさず、同一数値HWNDの再利用だけを既存所有者IDで検出する。
+            var currentThreadId = GetWindowThreadProcessId(guiFocus, out var currentProcessId);
+            var cacheContext = _automationFocusCacheContext.Observe(
+                guiFocus, guiFocusResult == "Success", currentThreadId, currentProcessId,
+                _nextAutomationRequestId);
+            if (cacheContext != AutomationFocusCacheContext.Match)
+            {
+                if (cacheContext == AutomationFocusCacheContext.Mismatch)
+                {
+                    var reason = guiFocus != _automationFocusCacheContext.Request.GuiFocusWindow
+                        ? "GuiFocusHwndChanged" : "GuiFocusHwndOwnerChanged";
+                    InvalidateAutomationFocusCache(reason, guiFocus);
+                }
+                PauseFastIme(FastImePollingPauseReason.TargetNotConfirmed);
+                return;
+            }
+        }
         if (_lastImeQueryTimestamp != 0 && Stopwatch.GetElapsedTime(_lastImeQueryTimestamp) < TimeSpan.FromMilliseconds(50))
         {
 #if IMESIGN_ENABLE_DIAGNOSTICS
@@ -622,7 +679,7 @@ internal sealed class ImeMonitor : IDisposable
 #if IMESIGN_ENABLE_DIAGNOSTICS
         _imeQueryCounts[3]++;
         DiagnosticLog.WriteMetric("IME_QUERY", 0, sampleId, 0, 0, started, completed,
-            $"Source=FastPoll State={result.State} Failure={result.Failure} ResultUse=PendingValidation");
+            $"Source=FastPoll Target={_diagnosticWindowIdentity.Get(queriedTarget, false)} State={result.State} Failure={result.Failure} ResultUse=PendingValidation");
 #endif
         var (postFocus, postCaret, _) = GetGuiFocus(foreground);
         if (generation != Interlocked.Read(ref _focusGeneration) || SafeGetForegroundWindow(out _) != foreground
@@ -663,11 +720,19 @@ internal sealed class ImeMonitor : IDisposable
             stateChanged, false, false);
 #if IMESIGN_ENABLE_DIAGNOSTICS
         _fastImeTransitionCount++;
-#endif
-        if (!decision.ShouldShow) return;
-#if IMESIGN_ENABLE_DIAGNOSTICS
+        if (!decision.ShouldShow)
+        {
+            DiagnosticLog.WriteMetric("DISPLAY_DECISION", 0, sampleId, 0, 0, started, Stopwatch.GetTimestamp(),
+                $"Outcome=Suppressed Reason=ImeChangeTriggerDisabled ImeChangeEnabled={_settings.ShowOnImeChange} " +
+                $"Trigger={decision.DescribeTriggers()} State={result.State} Target={_diagnosticWindowIdentity.Get(queriedTarget, false)}");
+            return;
+        }
         var displayId = Interlocked.Increment(ref _nextDisplayId);
+        DiagnosticLog.WriteMetric("DISPLAY_REQUEST", 0, sampleId, 0, displayId, started,
+            Stopwatch.GetTimestamp(),
+            $"Outcome=Requested Trigger={decision.DescribeTriggers()} EvaluationSource=FastIme State={result.State} Target={_diagnosticWindowIdentity.Get(queriedTarget, false)}");
 #else
+        if (!decision.ShouldShow) return;
         const long displayId = 0;
 #endif
         _indicator.ShowState(result.State, _settings, "FastIme", sampleId, displayId, completed);
@@ -703,6 +768,9 @@ internal sealed class ImeMonitor : IDisposable
         long firstEventId = 0, firstEventTimestamp = 0, lastEventId = 0, lastEventTimestamp = 0;
         var eventCount = 0;
 #if IMESIGN_ENABLE_DIAGNOSTICS
+        var diagnosticWinEventCount = 0;
+        var diagnosticWinEventDrops = 0L;
+        var totalDiagnosticWinEventDrops = 0L;
         lock (_eventSync)
         {
             focusEvent = _focusEvent;
@@ -719,6 +787,12 @@ internal sealed class ImeMonitor : IDisposable
             _firstPendingEventId = _firstPendingEventTimestamp = 0;
             _lastPendingEventId = _lastPendingEventTimestamp = 0;
             _pendingEventCount = 0;
+            // コールバック側と同じロック内で排出し、詳細行と集約ID範囲を同じサンプル境界に揃える。
+            var diagnosticEventDrain = _diagnosticWinEvents.DrainTo(_diagnosticEventDrain);
+            diagnosticWinEventCount = diagnosticEventDrain.Count;
+            totalDiagnosticWinEventDrops = diagnosticEventDrain.DroppedTotal;
+            diagnosticWinEventDrops = totalDiagnosticWinEventDrops - _reportedWinEventDrops;
+            _reportedWinEventDrops = totalDiagnosticWinEventDrops;
         }
 #else
         focusEvent = _focusEvent;
@@ -746,10 +820,49 @@ internal sealed class ImeMonitor : IDisposable
         var focusGeneration = Interlocked.Read(ref _focusGeneration);
         var uiaCacheExpired = _automationFocusReceivedTimestamp == 0
             || Stopwatch.GetElapsedTime(_automationFocusReceivedTimestamp) > TimeSpan.FromMilliseconds(750);
+        var cacheContext = AutomationFocusCacheContext.Match;
+        uint currentGuiThreadId = 0;
+        uint currentGuiProcessId = 0;
+        var currentGuiIdentityChecked = false;
+        var cacheBaseMatches = _automationFocusReceivedTimestamp != 0
+            && _automationFocusGeneration == focusGeneration && _automationFocusRoot == foregroundRoot;
+        if (cacheBaseMatches && !uiaCacheExpired)
+        {
+            var currentGuiFocusAvailable = guiFocusResult == "Success" && guiFocus != IntPtr.Zero;
+            var cachedRequest = _automationFocusCacheContext.Request;
+            if (currentGuiFocusAvailable && guiFocus == cachedRequest.GuiFocusWindow)
+            {
+                // 同じ数値HWNDが再利用された場合を検出するため、既存USER32 APIで所有者情報を照合する。
+                currentGuiThreadId = GetWindowThreadProcessId(guiFocus, out currentGuiProcessId);
+                currentGuiIdentityChecked = true;
+            }
+            cacheContext = _automationFocusCacheContext.Observe(
+                guiFocus,
+                currentGuiFocusAvailable,
+                currentGuiThreadId,
+                currentGuiProcessId,
+                _nextAutomationRequestId);
+            if (cacheContext == AutomationFocusCacheContext.Mismatch)
+            {
+                var mismatchReason = guiFocus != cachedRequest.GuiFocusWindow
+                    ? "GuiFocusHwndChanged" : "GuiFocusHwndOwnerChanged";
+                InvalidateAutomationFocusCache(mismatchReason, guiFocus);
+            }
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            else if (cacheContext == AutomationFocusCacheContext.Unavailable
+                && _lastLoggedAutomationContextUnavailableRequestId != cachedRequest.RequestId)
+            {
+                _lastLoggedAutomationContextUnavailableRequestId = cachedRequest.RequestId;
+                DiagnosticLog.Write("UIA_CACHE_NOT_USED",
+                    $"Reason=GuiFocusContextUnavailable UiaRequestId={cachedRequest.RequestId}");
+            }
+#endif
+        }
         var shouldRequestUia = ImeSchedulingPolicy.ShouldRequestUia(trigger,
             foregroundRoot != IntPtr.Zero, focusGeneration, foregroundRoot, guiFocus,
             _lastRequestedUiaGeneration, _lastRequestedUiaRoot, _lastRequestedUiaGuiFocus,
-            uiaCacheExpired || _lastSampleFocusGeneration != focusGeneration, _lastSampleHadUiaUncertainty);
+            uiaCacheExpired || cacheContext != AutomationFocusCacheContext.Match
+                || _lastSampleFocusGeneration != focusGeneration, _lastSampleHadUiaUncertainty);
         if (shouldRequestUia)
         {
             // 呼出しは専用MTAへ非同期に渡す。Dispatcherは照会完了を待たず、周期処理を続ける。
@@ -758,8 +871,20 @@ internal sealed class ImeMonitor : IDisposable
 #else
             const long queuedTimestamp = 0;
 #endif
+            uint requestThreadId = 0;
+            uint requestProcessId = 0;
+            if (guiFocus != IntPtr.Zero)
+            {
+                // 要求時点のHWND所有者を保存し、後の同一数値HWND再利用を区別する。
+                requestThreadId = GetWindowThreadProcessId(guiFocus, out requestProcessId);
+            }
             var request = new AutomationFocusRequest(++_nextAutomationRequestId, focusGeneration, foregroundRoot, guiFocus)
-            { QueuedTimestamp = queuedTimestamp, SampleId = sampleId };
+            {
+                QueuedTimestamp = queuedTimestamp,
+                SampleId = sampleId,
+                GuiFocusThreadId = requestThreadId,
+                GuiFocusProcessId = requestProcessId
+            };
             var requestAccepted = _automationWorker.Request(request);
             if (!requestAccepted)
                 DiagnosticLog.Write("AUTOMATION_REQUEST_REJECTED", "Reason=WorkerStopping");
@@ -783,7 +908,7 @@ internal sealed class ImeMonitor : IDisposable
 #endif
         }
         CheckAutomationTimeout(focusGeneration, foregroundRoot);
-        var automation = GetCurrentAutomationFocus(focusGeneration, foregroundRoot, sampleId);
+        var automation = GetCurrentAutomationFocus(focusGeneration, foregroundRoot, sampleId, cacheContext);
         _lastSampleHadUiaUncertainty = !automation.Available;
         _lastSampleFocusGeneration = focusGeneration;
 #if IMESIGN_ENABLE_DIAGNOSTICS
@@ -808,25 +933,80 @@ internal sealed class ImeMonitor : IDisposable
         var target = targetSelection.Window;
         var targetChanged = target != _lastTarget;
         // UIAの鮮度を保ったまま三状態へ分類し、根拠不足は直前の確定状態を壊さない。
-        var inputFocusStatus = TextInputFocusClassifier.Classify(automation.Available,
+        var inputFocusObservation = TextInputFocusClassifier.ClassifyObservation(automation.Available,
             automation.ControlKind, automation.HasValuePattern, automation.ValueIsReadOnly,
             automation.HasTextPattern, automation.TextIsReadOnly, automation.IsKeyboardFocusable,
             caretBelongs, guiFocusBelongs && guiFocus != IntPtr.Zero);
-        var focusEventBelongs = focusEvent && IsInForegroundTree(focusEventWindow, foreground);
+        var rawInputFocusObservation = inputFocusObservation;
         var automationIsFresh = automation.Available && _automationFocusGeneration == focusGeneration
             && _automationFocusRoot == foregroundRoot;
-        var focusTransition = _inputFocusTracker.Observe(inputFocusStatus,
+        var selectionCandidate = automationIsFresh && inputFocusObservation.IsSpreadsheetSelection;
+        var freshSpreadsheetSelectionObserved = selectionCandidate;
+        var checkSelectionIdentity = selectionCandidate
+            || _spreadsheetSelectionTracker.ShouldVerifyWindowIdentity(guiFocus);
+        uint selectionThreadId = 0;
+        uint selectionProcessId = 0;
+        var selectionGuiFocusValid = guiFocus != IntPtr.Zero;
+        if (checkSelectionIdentity && selectionGuiFocusValid)
+        {
+            if (!currentGuiIdentityChecked)
+            {
+                // キャッシュ検証で取得済みの所有者情報を共用し、同一サンプル内の重複API呼び出しを避ける。
+                currentGuiThreadId = GetWindowThreadProcessId(guiFocus, out currentGuiProcessId);
+                currentGuiIdentityChecked = true;
+            }
+            selectionThreadId = currentGuiThreadId;
+            selectionProcessId = currentGuiProcessId;
+            selectionGuiFocusValid = selectionThreadId != 0 && selectionProcessId != 0 && IsWindow(guiFocus);
+        }
+        var selectionFallback = inputFocusObservation.Evidence is InputFocusEvidence.CaretFallback
+            or InputFocusEvidence.GuiFocusFallback;
+        var selectionDecision = _spreadsheetSelectionTracker.Observe(foregroundRoot,
+            guiFocus, selectionThreadId, selectionProcessId, selectionGuiFocusValid,
+            caretWindow != IntPtr.Zero && IsSameOrRelatedWindow(caretWindow, guiFocus),
+            automationIsFresh, inputFocusObservation.IsSpreadsheetSelection,
+            automationIsFresh && inputFocusObservation.Status == InputFocusStatus.Focused
+                && inputFocusObservation.Evidence == InputFocusEvidence.UiaInputElement,
+            automationIsFresh && inputFocusObservation.Status == InputFocusStatus.Focused
+                && inputFocusObservation.Evidence == InputFocusEvidence.UiaUnknownWithCaret,
+            automationIsFresh && inputFocusObservation.Status == InputFocusStatus.NotFocused
+                && !inputFocusObservation.IsSpreadsheetSelection,
+            selectionFallback);
+        if (selectionDecision.SuppressCaretFallback)
+        {
+            // 直近にUIAがセル選択を確定した同一HWNDへ戻ったとき、反復キャレットfallbackだけを保留する。
+            inputFocusObservation = new InputFocusObservation(InputFocusStatus.Unknown,
+                InputFocusEvidence.Insufficient, IsSpreadsheetSelection: true);
+        }
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        if (selectionDecision.ShouldLog)
+            DiagnosticLog.Write("SPREADSHEET_SELECTION_CONTEXT",
+                $"Reason={selectionDecision.Reason} Registered={_spreadsheetSelectionTracker.HasRegistration} " +
+                $"AutomationFresh={automationIsFresh} SelectionObserved={freshSpreadsheetSelectionObserved} " +
+                $"DecisionSelectionContext={selectionDecision.IsSelectionContext} " +
+                $"FallbackSuppressed={selectionDecision.SuppressCaretFallback}");
+#endif
+        var focusEventBelongs = focusEvent && IsInForegroundTree(focusEventWindow, foreground);
+        var focusEventConfirmsCurrentFocus = focusEventBelongs && caretBelongs
+            && InputFocusStateTracker.CanConfirmFocusEvent(true, true,
+                IsSameOrRelatedWindow(focusEventWindow, guiFocus),
+                IsSameOrRelatedWindow(focusEventWindow, caretWindow));
+        var focusTransition = _inputFocusTracker.Observe(inputFocusObservation,
             new InputFocusContext(focusGeneration, foregroundRoot, guiFocus, target, foreground,
                 automationIsFresh && automation.Window != IntPtr.Zero && automationBelongs),
-            focusEventBelongs, automationIsFresh, automation, Stopwatch.GetTimestamp());
-        var textInputFocused = inputFocusStatus == InputFocusStatus.Focused;
+            focusEventConfirmsCurrentFocus, automationIsFresh, automation, Stopwatch.GetTimestamp());
+        // 表示・高速照会は生の推測値ではなく、状態トラッカーが確定した状態に従わせる。
+        var textInputFocused = focusTransition.Confirmed == InputFocusStatus.Focused;
+        // UIAが現世代のDataItem選択を確認したサンプルだけIME状態変化を許可する。
+        // 記憶済みselectionはfallback誤表示の抑止専用とし、ボタン等へ対象を広げない。
+        // 記憶済み選択はfallback抑止と現在HWNDへのIME照会に使うが、状態変更表示の許可根拠にはしない。
+        var imeStateChangeEligible = textInputFocused
+            || freshSpreadsheetSelectionObserved;
         // IME状態は前面ウィンドウ切替時にも必要なので、入力欄以外でも現在の対象窓へ問い合わせる。
         // 入力可能性はIME変更・入力フォーカス契機だけを制御し、ウィンドウ切替契機とは分離する。
         ImeStateReadResult result;
 #if IMESIGN_ENABLE_DIAGNOSTICS
         var imeStarted = Stopwatch.GetTimestamp();
-#else
-        const long imeStarted = 0;
 #endif
         var suppression = "";
         var imeQueryPerformed = false;
@@ -875,10 +1055,10 @@ internal sealed class ImeMonitor : IDisposable
                 imeQueryPerformed = true;
             }
         }
+#if IMESIGN_ENABLE_DIAGNOSTICS
         if (imeQueryPerformed)
             DiagnosticLog.WriteMetric("IME_QUERY", 0, sampleId, 0, 0, imeStarted, Stopwatch.GetTimestamp(),
-                $"Source={trigger} State={result.State} Failure={result.Failure}");
-#if IMESIGN_ENABLE_DIAGNOSTICS
+                $"Source={trigger} Target={_diagnosticWindowIdentity.Get(target, false)} State={result.State} Failure={result.Failure}");
         else if (target != IntPtr.Zero)
             DiagnosticLog.Write("IME_QUERY_REUSED", $"SampleId={sampleId} Source={trigger} SameTargetAndGeneration=true AgeUnderMs=50");
         else
@@ -890,7 +1070,7 @@ internal sealed class ImeMonitor : IDisposable
         var inputFocusTransition = focusTransition.Transition;
         var validState = result.State is ImeState.On or ImeState.Off;
         var decision = PopupTriggerPolicy.Evaluate(_settings, Enabled, textInputFocused,
-            target != IntPtr.Zero, result.State, stateChanged, inputFocusTransition,
+            imeStateChangeEligible, target != IntPtr.Zero, result.State, stateChanged, inputFocusTransition,
             foregroundWindowActivated);
 
         if (decision.ShouldShow)
@@ -933,7 +1113,7 @@ internal sealed class ImeMonitor : IDisposable
             suppression = automation.ControlKind switch
             {
                 FocusControlKind.NonTextControl => "FocusedOnNonTextControl",
-                FocusControlKind.SpreadsheetCell => "SpreadsheetCellHasNoCaret",
+                FocusControlKind.SpreadsheetCell => "SpreadsheetSelectionNotEditable",
                 _ => "NoTextCaretOrEditableTextPattern"
             };
         }
@@ -967,7 +1147,7 @@ internal sealed class ImeMonitor : IDisposable
                 $"FocusSource={targetSelection.Source} AutomationFocusSource={automation.Source} ControlType={automation.ControlType} FocusKind={automation.ControlKind} UiaKeyboardFocusable={automation.IsKeyboardFocusable} ValuePattern={automation.HasValuePattern} ValueReadOnly={automation.ValueIsReadOnly?.ToString() ?? "Unknown"} TextPattern={automation.HasTextPattern} TextReadOnly={automation.TextIsReadOnly?.ToString() ?? "Unknown"} AutomationBelongsToForeground={automationBelongs} " +
                 $"GuiFocusResult={guiFocusResult} GuiFocusBelongsToForeground={guiFocusBelongs} CaretBelongsToForeground={caretBelongs} TextInputFocused={textInputFocused} CachedFocusFresh={cachedFocusFresh} CachedFocusBelongsToForeground={cachedFocusBelongs} FocusTargetPresent={target != IntPtr.Zero} " +
                 $"ImeQueryPerformed={imeQueryPerformed} " +
-                $"FocusEvent={focusEvent} FocusEventBelongsToForeground={focusEventBelongs} ForegroundEvent={foregroundEvent} ForegroundEventBelongsToForeground={foregroundEventBelongs} " +
+                $"FocusEvent={focusEvent} FocusEventBelongsToForeground={focusEventBelongs} FocusEventConfirmsCurrentFocus={focusEventConfirmsCurrentFocus} ForegroundEvent={foregroundEvent} ForegroundEventBelongsToForeground={foregroundEventBelongs} " +
                 $"ImeState={result.State} ImeFailure={result.Failure} RawResponse={result.RawResponse?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "None"} " +
                 $"NativeError={result.NativeErrorCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "None"} Exception={result.ExceptionType ?? "None"} " +
                 $"TargetChanged={targetChanged} StateChanged={stateChanged} Triggers=IME:{_settings.ShowOnImeChange},Focus:{_settings.ShowOnTextFocus},Window:{_settings.ShowOnWindowChange} " +
@@ -985,21 +1165,26 @@ internal sealed class ImeMonitor : IDisposable
             $"SampleId={sampleId} Source={trigger} UiaRequestId={(automation.Available && _automationFocusGeneration == focusGeneration ? _automationFocusRequestId : 0)} " +
             $"EventCount={eventCount} FirstEventId={firstEventId} LastEventId={lastEventId} " +
             $"ControlKind={automation.ControlKind} ControlType={automation.ControlType} " +
+            $"RawInputFocusStatus={rawInputFocusObservation.Status} RawInputFocusEvidence={rawInputFocusObservation.Evidence} " +
+            $"RawSpreadsheetSelectionObserved={rawInputFocusObservation.IsSpreadsheetSelection} " +
             $"ValuePattern={automation.HasValuePattern} ValueReadOnly={automation.ValueIsReadOnly?.ToString() ?? "Unknown"} " +
             $"TextPattern={automation.HasTextPattern} TextReadOnly={automation.TextIsReadOnly?.ToString() ?? "Unknown"} " +
             $"KeyboardFocusable={automation.IsKeyboardFocusable} RuntimeIdComparison={automation.RuntimeIdComparison} " +
             $"GuiFocusResult={guiFocusResult} CaretPresent={caretWindow != IntPtr.Zero} " +
             $"GuiFocusPresent={guiFocus != IntPtr.Zero} CaretBelongsToForeground={caretBelongs} " +
             $"CaretToGuiFocus={caretToGuiFocus} CaretToUiaElement={caretToAutomation} GuiFocusToUiaElement={guiFocusToAutomation} " +
-            $"InputFocusStatus={focusTransition.Observed} ConfirmedInputFocusStatus={focusTransition.Confirmed} PreviousInputFocusStatus={focusTransition.PreviousConfirmed} " +
+                $"InputFocusStatus={focusTransition.Observed} InputFocusEvidence={focusTransition.Evidence} ConfirmedInputFocusStatus={focusTransition.Confirmed} PreviousInputFocusStatus={focusTransition.PreviousConfirmed} StateUpdateReason={focusTransition.StateUpdateReason} " +
             $"TextInputFocused={textInputFocused} PreviousTextInputFocused={focusTransition.PreviousConfirmed == InputFocusStatus.Focused} " +
             $"TargetChanged={targetChanged} FocusContextChanged={focusTransition.ContextChanged} FocusGenerationChanged={focusTransition.GenerationChanged} UiaElementChanged={focusTransition.UiaElementChanged} " +
-            $"FocusEvent={focusEvent} FocusEventBelongs={focusEventBelongs} " +
+            $"FocusEvent={focusEvent} FocusEventBelongs={focusEventBelongs} FocusEventConfirmsCurrentFocus={focusEventConfirmsCurrentFocus} " +
             $"InputFocusTransition={inputFocusTransition} InputFocusTransitionReason={inputFocusTransitionReason} " +
             $"ImeState={result.State} StateChanged={stateChanged} " +
             $"PolicyShow={decision.ShouldShow} PolicyImeChange={decision.ImeChange} " +
+            $"ImeStateChangeEligible={imeStateChangeEligible} ImeStateEligibilityReason={(textInputFocused ? "ConfirmedInputFocus" : freshSpreadsheetSelectionObserved ? "FreshConfirmedSpreadsheetSelection" : selectionDecision.IsSelectionContext ? "CachedSelectionOnlyForFallbackSuppression" : "NoEligibleInputContext")} " +
             $"PolicyTextFocus={decision.TextFocus} PolicyWindowChange={decision.WindowChange} " +
+            $"DuplicateTextFocusSuppressionReason={(focusTransition.Transition ? "None" : focusTransition.PreviousConfirmed == InputFocusStatus.Focused && focusTransition.Confirmed == InputFocusStatus.Focused ? "AlreadyConfirmedFocused" : "NoConfirmedTransition")} " +
             $"DisplaySuppression={suppression}");
+
 #endif
 
         _lastTarget = target;
@@ -1033,13 +1218,65 @@ internal sealed class ImeMonitor : IDisposable
             if (mayResumeFastIme)
                 _fastImePauseReason = FastImePollingPauseReason.TargetNotConfirmed;
         }
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        // クラス照会などの追加診断はIME基準値更新と短周期タイマー設定後に行い、通常処理の順序を保つ。
+        var identityStarted = Stopwatch.GetTimestamp();
+        var classLookups = new HashSet<IntPtr>();
+        var guiFocusParent = DiagnosticWindowIdentity.GetParentWindow(guiFocus);
+        var foregroundLabel = GetDiagnosticWindowLabel(foreground, classLookups);
+        var rootLabel = GetDiagnosticWindowLabel(foregroundRoot, classLookups);
+        var guiFocusLabel = GetDiagnosticWindowLabel(guiFocus, classLookups);
+        var guiFocusParentLabel = GetDiagnosticWindowLabel(guiFocusParent, classLookups);
+        var caretLabel = GetDiagnosticWindowLabel(caretWindow, classLookups);
+        var automationLabel = GetDiagnosticWindowLabel(automation.Window, classLookups);
+        var targetLabel = GetDiagnosticWindowLabel(target, classLookups);
+        var registrySnapshot = _diagnosticWindowIdentity.Snapshot();
+        DiagnosticLog.WriteMetric("WINDOW_OBSERVATION", 0, sampleId, _automationFocusRequestId,
+            _currentDisplayId, identityStarted, Stopwatch.GetTimestamp(),
+            $"Foreground={foregroundLabel} RootOwner={rootLabel} GuiFocus={guiFocusLabel} GuiFocusParentOrOwner={guiFocusParentLabel} Caret={caretLabel} " +
+            $"Automation={automationLabel} Target={targetLabel} ClassLookups={classLookups.Count} " +
+            $"RegistryCount={registrySnapshot.Count} RegistryGeneration={registrySnapshot.Generation} Evicted={registrySnapshot.EvictedCount}");
+        for (var index = 0; index < diagnosticWinEventCount; index++)
+        {
+            var diagnosticEvent = _diagnosticEventDrain[index];
+            var eventWindowLabel = GetDiagnosticWindowLabel(diagnosticEvent.Window, classLookups, false);
+            var eventKind = diagnosticEvent.EventType == EventSystemForeground ? "Foreground" : "ObjectFocus";
+            var inAggregateRange = eventCount > 0 && diagnosticEvent.EventId >= firstEventId
+                && diagnosticEvent.EventId <= lastEventId;
+            DiagnosticLog.WriteMetric("WINEVENT_DETAIL", diagnosticEvent.EventId, sampleId, 0, 0,
+                diagnosticEvent.Timestamp, sampleStarted,
+                $"Kind={eventKind} EventType={diagnosticEvent.EventType} ObjectId={diagnosticEvent.ObjectId} " +
+                $"ChildId={diagnosticEvent.ChildId} EventThread={diagnosticEvent.EventThread} " +
+                $"NativeEventTime={diagnosticEvent.NativeEventTime} Window={eventWindowLabel} " +
+                $"InAggregateRange={inAggregateRange}");
+        }
+        if (diagnosticWinEventDrops > 0)
+            DiagnosticLog.Write("WINEVENT_BUFFER_DROPPED",
+                $"SampleId={sampleId} DroppedSincePreviousSample={diagnosticWinEventDrops} TotalDropped={totalDiagnosticWinEventDrops}");
+#endif
     }
+
+#if IMESIGN_ENABLE_DIAGNOSTICS
+    /// <summary>サンプル内の異なるHWNDだけ最大8個までクラス照会し、同じHWND IDを再利用する。</summary>
+    /// <param name="hwnd">匿名化する対象HWND。</param>
+    /// <param name="classLookups">このサンプルですでにクラス照会を数えたHWND集合。</param>
+    /// <param name="allowClassLookup">イベント対象でクラス照会を許す場合true。</param>
+    /// <returns>許可リスト済みクラス名を含むログ用匿名ラベル。</returns>
+    private DiagnosticWindowLabel GetDiagnosticWindowLabel(IntPtr hwnd, HashSet<IntPtr> classLookups,
+        bool allowClassLookup = true)
+    {
+        var includeClass = allowClassLookup && hwnd != IntPtr.Zero
+            && (classLookups.Contains(hwnd) || classLookups.Count < DiagnosticWindowIdentity.MaximumClassLookupsPerSample);
+        if (includeClass) classLookups.Add(hwnd);
+        return _diagnosticWindowIdentity.Get(hwnd, includeClass);
+    }
+#endif
 
     /// <summary>
     /// 専用MTAワーカーからだけ呼ばれ、現在要素の分類属性を値へ写す。
     /// AutomationElementやPatternなどCOMラッパーはこのメソッドの外へ返さない。
     /// </summary>
-    /// <summary>既存UIA照会をMTAワーカーで実行し、例外時は診断比較基準を破棄して再送出する。</summary>
+    /// <summary>既存UIA照会をMTAワーカーで実行し、例外時は要素ID比較基準も破棄する。</summary>
     private AutomationFocusElement QueryFocusedElement()
     {
         try
@@ -1048,26 +1285,18 @@ internal sealed class ImeMonitor : IDisposable
         }
         catch (Exception)
         {
-#if IMESIGN_ENABLE_DIAGNOSTICS
-            _previousQueriedRuntimeId = null;
-#endif
+            _previousQueriedRuntimeIdFingerprint = null;
             throw;
         }
     }
 
-    /// <summary>現在のUIA要素から既存分類情報を読み、診断ビルドだけRuntimeId比較状態を添える。</summary>
-#if IMESIGN_ENABLE_DIAGNOSTICS
+    /// <summary>現在要素の既存分類情報を読み、同型入力欄移動用にRuntimeId差分だけを添える。</summary>
     private AutomationFocusElement QueryFocusedElementCore()
-#else
-    private static AutomationFocusElement QueryFocusedElementCore()
-#endif
     {
         var focused = AutomationElement.FocusedElement;
         if (focused is null)
         {
-#if IMESIGN_ENABLE_DIAGNOSTICS
-            _previousQueriedRuntimeId = null;
-#endif
+            _previousQueriedRuntimeIdFingerprint = null;
             return AutomationFocusElement.Unavailable("NoFocusedElement");
         }
 
@@ -1090,23 +1319,24 @@ internal sealed class ImeMonitor : IDisposable
         var source = hwnd == IntPtr.Zero ? "FocusedElementWithoutWindowHandle" : "UIAutomationFocusedElement";
         var element = new AutomationFocusElement(true, hwnd, source, controlType, controlKind, hasValuePattern,
             valueIsReadOnly, hasTextPattern, textIsReadOnly, isKeyboardFocusable);
-#if IMESIGN_ENABLE_DIAGNOSTICS
         try
         {
-            // UIA RuntimeIdは既存MTAワーカー内だけで比較する。識別値は保持を一世代に制限し、ログには状態だけを出す。
-            var comparison = AutomationRuntimeIdPolicy.Compare(_previousQueriedRuntimeId, focused.GetRuntimeId());
-            _previousQueriedRuntimeId = comparison.Next;
-            return element with { RuntimeIdComparison = comparison.Status };
+            // UIA RuntimeIdは既存MTAワーカー内だけで比較する。値は上限付きで一時保持し、UI側・ログへ渡さない。
+            var comparison = AutomationRuntimeIdPolicy.Compare(_previousQueriedRuntimeIdFingerprint,
+                focused.GetRuntimeId());
+            _previousQueriedRuntimeIdFingerprint = comparison.Next;
+            return element with
+            {
+                RuntimeIdComparison = comparison.Status,
+                RuntimeIdFingerprint = comparison.Next
+            };
         }
         catch (Exception)
         {
-            // 診断用APIの失敗は判定不能として扱い、入力監視結果や表示条件へ影響させない。
-            _previousQueriedRuntimeId = null;
+            // API未対応やプロバイダー例外では従来の意味属性判定を保ち、比較基準だけを破棄する。
+            _previousQueriedRuntimeIdFingerprint = null;
             return element with { RuntimeIdComparison = AutomationRuntimeIdComparison.Unavailable };
         }
-#else
-        return element;
-#endif
     }
 
     /// <summary>ワーカー結果をUI Dispatcherへ非同期転送する。ここでは照会結果を待たない。</summary>
@@ -1156,10 +1386,10 @@ internal sealed class ImeMonitor : IDisposable
         var generationBefore = Interlocked.Read(ref _focusGeneration);
         var foreground = SafeGetForegroundWindow(out _);
         var foregroundRoot = GetRootOwner(foreground);
-        var currentGuiFocus = GetGuiFocus(foreground).Focus;
+        var (currentGuiFocus, _, currentGuiFocusResult) = GetGuiFocus(foreground);
         var generationAfter = Interlocked.Read(ref _focusGeneration);
-        if (generationBefore != generationAfter || !AutomationFocusResultPolicy.IsCurrent(
-                result, generationAfter, foregroundRoot, currentGuiFocus, _lastAppliedAutomationRequestId))
+        if (generationBefore != generationAfter || !AutomationFocusResultPolicy.IsCurrentRequestAndRoot(
+                result, generationAfter, foregroundRoot, _lastAppliedAutomationRequestId))
         {
             DiagnosticLog.Write("AUTOMATION_RESULT_IGNORED", "Reason=StaleGenerationSequenceOrForeground");
             DiagnosticLog.WriteMetric("UIA_RESULT_DISCARDED", 0, result.Request.SampleId,
@@ -1168,10 +1398,79 @@ internal sealed class ImeMonitor : IDisposable
             return;
         }
 
+        uint currentThreadId = 0;
+        uint currentProcessId = 0;
+        var currentGuiFocusAvailable = currentGuiFocusResult == "Success" && currentGuiFocus != IntPtr.Zero;
+        if (currentGuiFocusAvailable)
+            currentThreadId = GetWindowThreadProcessId(currentGuiFocus, out currentProcessId);
+        var resultContext = AutomationFocusCachePolicy.Compare(
+            result.Request.GuiFocusWindow,
+            result.Request.GuiFocusThreadId,
+            result.Request.GuiFocusProcessId,
+            currentGuiFocus,
+            currentGuiFocusAvailable,
+            currentThreadId,
+            currentProcessId);
+        if (resultContext == AutomationFocusCacheContext.Mismatch)
+        {
+            // 遅延した別コンテキストの結果だけを拒否し、現在のキャッシュは独立して照合する。
+            var appliedCacheFresh = _automationFocusReceivedTimestamp != 0
+                && _automationFocusGeneration == generationAfter
+                && _automationFocusRoot == foregroundRoot
+                && Stopwatch.GetElapsedTime(_automationFocusReceivedTimestamp)
+                    <= TimeSpan.FromMilliseconds(750);
+            if (appliedCacheFresh)
+            {
+                var appliedCacheContext = _automationFocusCacheContext.Observe(
+                    currentGuiFocus, currentGuiFocusAvailable,
+                    currentThreadId, currentProcessId, _nextAutomationRequestId);
+                if (appliedCacheContext == AutomationFocusCacheContext.Mismatch)
+                {
+                    var reason = currentGuiFocus != _automationFocusCacheContext.Request.GuiFocusWindow
+                        ? "GuiFocusHwndChanged" : "GuiFocusHwndOwnerChanged";
+                    InvalidateAutomationFocusCache(reason, currentGuiFocus);
+                }
+            }
+            DiagnosticLog.Write("AUTOMATION_RESULT_IGNORED", "Reason=ResultGuiFocusContextMismatch");
+            DiagnosticLog.WriteMetric("UIA_RESULT_DISCARDED", 0, result.Request.SampleId,
+                result.Request.RequestId, 0, result.CompletedTimestamp, Stopwatch.GetTimestamp(),
+                "Reason=ResultGuiFocusContextMismatch");
+            return;
+        }
+        if (resultContext == AutomationFocusCacheContext.Unavailable)
+        {
+            DiagnosticLog.Write("AUTOMATION_RESULT_IGNORED", "Reason=GuiFocusContextUnavailable");
+            DiagnosticLog.WriteMetric("UIA_RESULT_DISCARDED", 0, result.Request.SampleId,
+                result.Request.RequestId, 0, result.CompletedTimestamp, Stopwatch.GetTimestamp(),
+                "Reason=GuiFocusContextUnavailable");
+            return;
+        }
+        if (!AutomationFocusResultPolicy.IsCurrentInGuiFocusContext(
+                result, generationAfter, foregroundRoot, currentGuiFocus, currentGuiFocusAvailable,
+                currentThreadId, currentProcessId, _lastAppliedAutomationRequestId))
+        {
+            DiagnosticLog.Write("AUTOMATION_RESULT_IGNORED", "Reason=StaleGenerationSequenceOrForeground");
+            DiagnosticLog.WriteMetric("UIA_RESULT_DISCARDED", 0, result.Request.SampleId,
+                result.Request.RequestId, 0, result.CompletedTimestamp, Stopwatch.GetTimestamp(),
+                "Reason=StaleGenerationSequenceOrForeground");
+            return;
+        }
+
+        // 不一致を観測する前に発行された遅延要求では、破棄済みコンテキストを復帰させない。
+        if (!_automationFocusCacheContext.CanApply(result.Request))
+        {
+            DiagnosticLog.Write("AUTOMATION_RESULT_IGNORED", "Reason=IssuedBeforeGuiFocusCacheDiscard");
+            DiagnosticLog.WriteMetric("UIA_RESULT_DISCARDED", 0, result.Request.SampleId,
+                result.Request.RequestId, 0, result.CompletedTimestamp, Stopwatch.GetTimestamp(),
+                "Reason=IssuedBeforeGuiFocusCacheDiscard");
+            return;
+        }
+
         _lastAppliedAutomationRequestId = result.Request.RequestId;
         _automationFocus = result.Element;
         _automationFocusGeneration = result.Request.FocusGeneration;
         _automationFocusRoot = result.Request.ForegroundRoot;
+        if (!_automationFocusCacheContext.Apply(result.Request)) return;
         _automationFocusReceivedTimestamp = Stopwatch.GetTimestamp();
         var shouldReevaluate = ImeSchedulingPolicy.IsNewUiaResult(result.Request.FocusGeneration,
             result.Element, _lastUiaFollowUpGeneration, _lastUiaFollowUpElement);
@@ -1181,11 +1480,15 @@ internal sealed class ImeMonitor : IDisposable
         _lastUiaFollowUpGeneration = result.Request.FocusGeneration;
         _lastUiaFollowUpElement = result.Element;
 #if IMESIGN_ENABLE_DIAGNOSTICS
+        var elementLabel = _diagnosticWindowIdentity.Get(result.Element.Window, false);
+        var requestRootLabel = _diagnosticWindowIdentity.Get(result.Request.ForegroundRoot, false);
+        var requestFocusLabel = _diagnosticWindowIdentity.Get(result.Request.GuiFocusWindow, false);
         _automationFocusRequestId = result.Request.RequestId;
         _automationFocusCompletedTimestamp = result.CompletedTimestamp;
         _automationFocusAppliedTimestamp = _automationFocusReceivedTimestamp;
         DiagnosticLog.WriteMetric("UIA_RESULT_APPLIED", 0, result.Request.SampleId, result.Request.RequestId, 0,
-            result.CompletedTimestamp, _automationFocusAppliedTimestamp, $"Failure={result.Failure}");
+            result.CompletedTimestamp, _automationFocusAppliedTimestamp,
+            $"Failure={result.Failure} Element={elementLabel} RequestRoot={requestRootLabel} RequestGuiFocus={requestFocusLabel}");
 #endif
         DiagnosticLog.Write("AUTOMATION_RESULT",
             $"Failure={result.Failure} ElapsedMs={result.ElapsedMilliseconds} ElementAvailable={result.Element.Available} Exception={result.ExceptionType ?? "None"}");
@@ -1230,8 +1533,12 @@ internal sealed class ImeMonitor : IDisposable
     /// <param name="foregroundRoot">現在前面のRootOwner。</param>
     /// <param name="sampleId">今回のサンプル識別子。</param>
     /// <returns>有効なキャッシュ。期限切れ・世代違いの場合は入力根拠のない値。</returns>
-    private AutomationFocusElement GetCurrentAutomationFocus(long focusGeneration, IntPtr foregroundRoot, long sampleId)
+    private AutomationFocusElement GetCurrentAutomationFocus(long focusGeneration, IntPtr foregroundRoot,
+        long sampleId, AutomationFocusCacheContext cacheContext)
     {
+        if (cacheContext != AutomationFocusCacheContext.Match)
+            return AutomationFocusElement.Unavailable(cacheContext == AutomationFocusCacheContext.Mismatch
+                ? "GuiFocusContextMismatch" : "GuiFocusContextUnavailable");
         var cacheMatches = _automationFocusGeneration == focusGeneration && _automationFocusRoot == foregroundRoot
                            && _automationFocusReceivedTimestamp != 0;
         var expired = cacheMatches
@@ -1249,6 +1556,26 @@ internal sealed class ImeMonitor : IDisposable
             || expired)
             return AutomationFocusElement.Unavailable("NoCurrentAutomationResult");
         return _automationFocus;
+    }
+
+    /// <summary>GUIフォーカス不一致が確定したUIA値を後続判定から除外する。</summary>
+    private void InvalidateAutomationFocusCache(string reason, IntPtr currentGuiFocus,
+        AutomationFocusRequest? mismatchedRequest = null)
+    {
+        _automationFocusCacheContext.Discard(_nextAutomationRequestId);
+        _automationFocus = AutomationFocusElement.Unavailable("GuiFocusContextMismatch");
+        _automationFocusGeneration = -1;
+        _automationFocusRoot = IntPtr.Zero;
+        _automationFocusReceivedTimestamp = 0;
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        var requestFocus = mismatchedRequest?.GuiFocusWindow
+            ?? _automationFocusCacheContext.Request.GuiFocusWindow;
+        var requestedFocusLabel = _diagnosticWindowIdentity.Get(
+            requestFocus, false);
+        var currentFocusLabel = _diagnosticWindowIdentity.Get(currentGuiFocus, false);
+        DiagnosticLog.Write("UIA_CACHE_DISCARDED",
+            $"Reason={reason} RequestGuiFocus={requestedFocusLabel} CurrentGuiFocus={currentFocusLabel}");
+#endif
     }
 
     /// <summary>UIA標準型をテキスト欄、表セル、非テキスト操作、その他へ分類する。</summary>
@@ -1381,6 +1708,20 @@ internal sealed class ImeMonitor : IDisposable
         }
     }
 
+    /// <summary>イベントHWNDが現在のGUIフォーカスおよびキャレットと同じネイティブ領域か確認する。</summary>
+    /// <param name="eventWindow">WinEventが通知したHWND。</param>
+    /// <param name="currentWindow">現在確認できているGUIフォーカスまたはキャレットHWND。</param>
+    /// <returns>同一HWNDまたは親子HWNDならtrue。無効HWNDはfalse。</returns>
+    private static bool IsSameOrRelatedWindow(IntPtr eventWindow, IntPtr currentWindow)
+    {
+        if (eventWindow == IntPtr.Zero || currentWindow == IntPtr.Zero)
+            return false;
+        if (eventWindow == currentWindow)
+            return IsWindow(eventWindow);
+        return IsWindow(eventWindow) && IsWindow(currentWindow)
+               && (IsChild(eventWindow, currentWindow) || IsChild(currentWindow, eventWindow));
+    }
+
     /// <summary>状態は取得できたが契機設定が許可しない場合、抑止理由を固定ラベルで作る。</summary>
     /// <param name="stateChanged">同一対象のIME状態が前回から変化したか。</param>
     /// <param name="focusTransition">入力可能要素への遷移が発生したか。</param>
@@ -1435,7 +1776,9 @@ internal sealed class ImeMonitor : IDisposable
         DiagnosticLog.Write("MONITOR_STOP", $"TimerStopped={!_timer.IsEnabled} FocusUnhooked={focusUnhooked} ForegroundUnhooked={foregroundUnhooked}");
 #if IMESIGN_ENABLE_DIAGNOSTICS
         DiagnosticLog.Write("MONITOR_SUMMARY", string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"Periodic={_evaluationCounts[0]} WinEvent={_evaluationCounts[1]} UiaResult={_evaluationCounts[2]} FastImeEvaluations={_evaluationCounts[3]} UiaRequestsPeriodic={_uiaRequestCounts[0]} UiaRequestsWinEvent={_uiaRequestCounts[1]} ImeQueriesPeriodic={_imeQueryCounts[0]} ImeQueriesWinEvent={_imeQueryCounts[1]} ImeQueriesFast={_imeQueryCounts[3]} FastImeSkips={_fastImeSkipCount} FastImeTransitions={_fastImeTransitionCount} CoalescedEvents={_coalescedEventCount} CoalescedEvaluations={_coalescedEvaluationCount} DuplicateSuppressed={_duplicateEvaluationCount} DuplicateImeQuerySuppressed={_duplicateImeQuerySuppressions} UiaSameResultSuppressed={_uiaSameResultSuppressions} UiaReevaluations={_uiaReevaluationCount} DiagnosticProducerAvgUs={DiagnosticLog.AverageMetricProducerMicroseconds:F2} Summary=BestEffort"));
+            $"Periodic={_evaluationCounts[0]} WinEvent={_evaluationCounts[1]} UiaResult={_evaluationCounts[2]} FastImeEvaluations={_evaluationCounts[3]} UiaRequestsPeriodic={_uiaRequestCounts[0]} UiaRequestsWinEvent={_uiaRequestCounts[1]} ImeQueriesPeriodic={_imeQueryCounts[0]} ImeQueriesWinEvent={_imeQueryCounts[1]} ImeQueriesFast={_imeQueryCounts[3]} FastImeSkips={_fastImeSkipCount} FastImeTransitions={_fastImeTransitionCount} CoalescedEvents={_coalescedEventCount} CoalescedEvaluations={_coalescedEvaluationCount} DuplicateSuppressed={_duplicateEvaluationCount} DuplicateImeQuerySuppressed={_duplicateImeQuerySuppressions} UiaSameResultSuppressed={_uiaSameResultSuppressions} UiaReevaluations={_uiaReevaluationCount} " +
+            $"WinEventBufferDropped={_diagnosticWinEvents.DroppedTotal} WindowIdentityEvicted={_diagnosticWindowIdentity.Snapshot().EvictedCount} " +
+            $"DiagnosticLogDropped={DiagnosticLog.QueueWriterDropCount} DiagnosticProducerAvgUs={DiagnosticLog.AverageMetricProducerMicroseconds:F2} Summary=BestEffort"));
 #endif
         _foregroundHook = _focusHook = IntPtr.Zero;
     }
@@ -1486,9 +1829,7 @@ internal sealed class ImeMonitor : IDisposable
     [DllImport("user32.dll", SetLastError = true)] private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-#if IMESIGN_ENABLE_DIAGNOSTICS
     [DllImport("user32.dll")] private static extern bool IsChild(IntPtr parent, IntPtr child);
-#endif
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern int GetClassName(IntPtr hwnd, [Out] char[] className, int maxCount);
 }

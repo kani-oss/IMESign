@@ -1,0 +1,6 @@
+<Project>
+  <PropertyGroup>
+    <!-- SDKが既定の中間・最終出力先を計算した後に上書きし、通常版と診断版を分離する。 -->
+    <IntermediateOutputPath>obj/$(IMESignBuildFlavor)/$(MSBuildProjectName)/$(Configuration)/$(TargetFramework)/</IntermediateOutputPath>
+  </PropertyGroup>
+</Project>

@@ -1,5 +1,32 @@
 namespace IMESign;
 
+/// <summary>入力フォーカス観測の状態と、その状態を支える固定分類の根拠。</summary>
+internal readonly record struct InputFocusObservation(InputFocusStatus Status, InputFocusEvidence Evidence,
+    bool IsSpreadsheetSelection = false);
+
+/// <summary>個人情報を含まずに診断できる入力フォーカス判定の根拠。</summary>
+internal enum InputFocusEvidence
+{
+    /// <summary>UIAが編集可能な入力要素を確認した。</summary>
+    UiaInputElement,
+    /// <summary>UIAのセル分類と現在キャレットを組み合わせた。</summary>
+    UiaCellAndCaret,
+    /// <summary>要素分類が不明で、現在キャレットだけを代替根拠とした。</summary>
+    CaretFallback,
+    /// <summary>新鮮UIAが未知要素を取得し、現在キャレットを補助根拠とした。</summary>
+    UiaUnknownWithCaret,
+    /// <summary>要素分類が不明で、GUIフォーカスとUIAのキーボード可否を代替根拠とした。</summary>
+    GuiFocusFallback,
+    /// <summary>新鮮UIAの未知要素がキーボード可で、GUIフォーカスを補助根拠とした。</summary>
+    UiaUnknownWithGuiFocus,
+    /// <summary>UIAが入力不可の要素を確認した。</summary>
+    UiaNonInputElement,
+    /// <summary>UIAがDataItemセルを確認した。キャレットがあってもセル選択だけでは入力開始としない。</summary>
+    UiaSpreadsheetSelection,
+    /// <summary>確定に足る観測情報がない。</summary>
+    Insufficient
+}
+
 /// <summary>UI AutomationとWindowsのキャレット情報を組み合わせ、実際に文字を入力できる状態か判定する。</summary>
 internal static class TextInputFocusClassifier
 {
@@ -17,17 +44,50 @@ internal static class TextInputFocusClassifier
     public static InputFocusStatus Classify(bool automationAvailable, FocusControlKind controlKind,
         bool hasValuePattern, bool? valueIsReadOnly, bool hasTextPattern, bool? textIsReadOnly,
         bool isKeyboardFocusable, bool hasCurrentCaret, bool hasCurrentGuiFocus)
+        => ClassifyObservation(automationAvailable, controlKind, hasValuePattern, valueIsReadOnly,
+            hasTextPattern, textIsReadOnly, isKeyboardFocusable, hasCurrentCaret, hasCurrentGuiFocus).Status;
+
+    /// <summary>三状態の生観測と根拠を分けて返し、後段が弱い代替根拠を識別できるようにする。</summary>
+    /// <param name="automationAvailable">現世代・前面Rootの有効なUIA結果がある場合true。</param>
+    /// <param name="controlKind">UIA要素の既存分類。</param>
+    /// <param name="hasValuePattern">ValuePatternの有無。</param>
+    /// <param name="valueIsReadOnly">ValuePatternの読み取り専用状態。</param>
+    /// <param name="hasTextPattern">TextPatternの有無。</param>
+    /// <param name="textIsReadOnly">TextPatternの読み取り専用状態。</param>
+    /// <param name="isKeyboardFocusable">UIAが報告したキーボードフォーカス可否。</param>
+    /// <param name="hasCurrentCaret">前面GUIスレッドに現在キャレットがある場合true。</param>
+    /// <param name="hasCurrentGuiFocus">前面GUIスレッドに現在フォーカスHWNDがある場合true。</param>
+    /// <returns>生の状態と判定根拠。</returns>
+    public static InputFocusObservation ClassifyObservation(bool automationAvailable, FocusControlKind controlKind,
+        bool hasValuePattern, bool? valueIsReadOnly, bool hasTextPattern, bool? textIsReadOnly,
+        bool isKeyboardFocusable, bool hasCurrentCaret, bool hasCurrentGuiFocus)
     {
+        if (controlKind == FocusControlKind.SpreadsheetCell)
+            return new InputFocusObservation(InputFocusStatus.NotFocused,
+                InputFocusEvidence.UiaSpreadsheetSelection, IsSpreadsheetSelection: true);
+
         if (CanAcceptText(controlKind, hasValuePattern, valueIsReadOnly, hasTextPattern,
                 textIsReadOnly, isKeyboardFocusable, hasCurrentCaret, hasCurrentGuiFocus))
-            return InputFocusStatus.Focused;
+        {
+            var evidence = controlKind switch
+            {
+                FocusControlKind.Unknown when hasCurrentCaret && automationAvailable => InputFocusEvidence.UiaUnknownWithCaret,
+                FocusControlKind.Unknown when hasCurrentCaret => InputFocusEvidence.CaretFallback,
+                FocusControlKind.Unknown when automationAvailable => InputFocusEvidence.UiaUnknownWithGuiFocus,
+                FocusControlKind.Unknown => InputFocusEvidence.GuiFocusFallback,
+                FocusControlKind.SpreadsheetCell => InputFocusEvidence.UiaCellAndCaret,
+                _ => InputFocusEvidence.UiaInputElement
+            };
+            return new InputFocusObservation(InputFocusStatus.Focused, evidence);
+        }
 
         // Unknown分類で現在のキャレットもない場合は否定根拠ではなく取得情報の不足。
         if (controlKind == FocusControlKind.Unknown && !hasCurrentCaret)
-            return InputFocusStatus.Unknown;
+            return new InputFocusObservation(InputFocusStatus.Unknown, InputFocusEvidence.Insufficient);
         if (!automationAvailable && !hasCurrentCaret)
-            return InputFocusStatus.Unknown;
-        return InputFocusStatus.NotFocused;
+            return new InputFocusObservation(InputFocusStatus.Unknown, InputFocusEvidence.Insufficient);
+        return new InputFocusObservation(InputFocusStatus.NotFocused,
+            automationAvailable ? InputFocusEvidence.UiaNonInputElement : InputFocusEvidence.Insufficient);
     }
 
     /// <summary>現在フォーカス中の要素と現在キャレットから文字入力先かを判定する。</summary>
@@ -58,8 +118,9 @@ internal static class TextInputFocusClassifier
             // 属性がtrueなら選択用キャレットの可能性があるため入力欄として扱わない。
             FocusControlKind.Document => isKeyboardFocusable && hasTextPattern
                                          && (textIsReadOnly == false || (textIsReadOnly is null && hasCurrentCaret)),
-            // 表計算ソフトのセルはDataItemとして公開される場合がある。セル選択はキャレットなし、セル編集はキャレットありで区別する。
-            FocusControlKind.SpreadsheetCell => hasCurrentCaret,
+            // DataItemセルのキャレットは選択中にも存在するため、入力可能性の根拠に使わない。
+            // 編集可能なセルはUIAが公開するEdit等の入力要素、または新鮮な未知要素の独立判定で扱う。
+            FocusControlKind.SpreadsheetCell => false,
             // ボタンやメニューに古いキャレットが残っても入力欄と誤認しない。
             FocusControlKind.NonTextControl => false,
             // 独自のセル編集ではUIAパターンが不足する場合があるため、現在のキャレットを代替根拠にする。
@@ -81,7 +142,7 @@ internal enum FocusControlKind
     ComboBox,
     /// <summary>読み取り専用でないTextPatternを持つ文書面。</summary>
     Document,
-    /// <summary>表のDataItemセル。現在キャレットがある編集状態だけを入力先とする。</summary>
+    /// <summary>表のDataItemセル。選択状態ではキャレットの有無に関わらず入力先としない。</summary>
     SpreadsheetCell,
     /// <summary>ボタン、メニュー等。古いキャレットやUIA汎用性より優先して除外する。</summary>
     NonTextControl

@@ -22,8 +22,12 @@ internal static class DiagnosticLog
     private static Thread? _writer;
     private static volatile bool _enabled;
     private static volatile bool _writerFailed;
+#if !IMESIGN_ENABLE_DIAGNOSTICS
     private static long _droppedRecords;
+#endif
 #if IMESIGN_ENABLE_DIAGNOSTICS
+    private static readonly string RunId = Guid.NewGuid().ToString("N");
+    private static readonly DiagnosticLogQueueWriter SequencedQueueWriter = new(RunId);
     private static long _metricProducerTicks;
     private static long _metricProducerCount;
 #endif
@@ -31,6 +35,7 @@ internal static class DiagnosticLog
     public static string FilePath => ResolvedPath.Value;
     internal static bool IsEnabled => _enabled;
 #if IMESIGN_ENABLE_DIAGNOSTICS
+    internal static long QueueWriterDropCount => SequencedQueueWriter.Snapshot().Dropped;
     internal static double AverageMetricProducerMicroseconds =>
         Interlocked.Read(ref _metricProducerCount) == 0 ? 0
             : Stopwatch.GetElapsedTime(0, Interlocked.Read(ref _metricProducerTicks)).TotalMicroseconds
@@ -115,6 +120,9 @@ internal static class DiagnosticLog
     /// <summary>終了時に最大500msだけログを排出し、監視終了を長時間待たせない。</summary>
     public static void Shutdown()
     {
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        Write("LOG_SHUTDOWN", $"Requested=true DroppedTotal={SequencedQueueWriter.Snapshot().Dropped}");
+#endif
         _enabled = false;
         var queue = _queue;
         var writer = _writer;
@@ -150,12 +158,21 @@ internal static class DiagnosticLog
                     TraceFailure("IMESign diagnostic write failed; further records are discarded");
                 }
             }
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            var finalDropped = SequencedQueueWriter.Snapshot().Dropped;
+            if (finalDropped > 0 && !_writerFailed)
+            {
+                var notice = SequencedQueueWriter.CreateFinalDropNotice(finalDropped);
+                if (notice is not null && !TryAppendSafely(FilePath, notice, MaximumBytes)) _writerFailed = true;
+            }
+#else
             var finalDropped = Interlocked.Exchange(ref _droppedRecords, 0);
             if (finalDropped > 0 && !_writerFailed)
             {
                 var notice = $"{DateTimeOffset.Now:O}\tMETRICS_DROPPED\tCount={finalDropped}{Environment.NewLine}";
                 if (!TryAppendSafely(FilePath, notice, MaximumBytes)) _writerFailed = true;
             }
+#endif
         }
         catch (Exception exception)
         {
@@ -172,6 +189,9 @@ internal static class DiagnosticLog
         if (queue is null || _writerFailed) return;
         if (line.Length > MaximumLineCharacters)
             line = line[..(MaximumLineCharacters - Environment.NewLine.Length)] + Environment.NewLine;
+#if IMESIGN_ENABLE_DIAGNOSTICS
+        SequencedQueueWriter.TryEnqueue(queue, line);
+#else
         var dropped = Interlocked.Exchange(ref _droppedRecords, 0);
         if (dropped > 0)
         {
@@ -179,6 +199,7 @@ internal static class DiagnosticLog
             if (!TryEnqueue(queue, notice)) Interlocked.Add(ref _droppedRecords, dropped);
         }
         if (!TryEnqueue(queue, line)) Interlocked.Increment(ref _droppedRecords);
+#endif
     }
 
     /// <summary>容量制限付きキューへ待たずに追加し、満杯ならfalseを返す。</summary>
@@ -230,8 +251,14 @@ internal static class DiagnosticLog
             var previousPath = path + ".1";
             if (File.Exists(previousPath)) File.Delete(previousPath);
             File.Move(path, previousPath);
+#if IMESIGN_ENABLE_DIAGNOSTICS
+            // LogSeqの固定文字列は数値連番の対象外であることを示し、解析時に別扱いできるようにする。
+            File.WriteAllText(path,
+                $"{DateTimeOffset.Now:O}\tRunId={RunId}\tLogSeq=ROTATION\tLOG_ROTATED{Environment.NewLine}", Encoding);
+#else
             File.WriteAllText(path,
                 $"{DateTimeOffset.Now:O}\tLOG_ROTATED\tPreviousLog=ime-sign-diagnostics.log.1{Environment.NewLine}", Encoding);
+#endif
         }
         File.AppendAllText(path, line, Encoding);
     }
@@ -246,3 +273,69 @@ internal static class DiagnosticLog
             "IMESign", "ime-sign-diagnostics.log");
     }
 }
+
+#if IMESIGN_ENABLE_DIAGNOSTICS
+/// <summary>採番と有界キュー投入を直列化し、欠落時も監視側を待たせず累積数を残す。</summary>
+internal sealed class DiagnosticLogQueueWriter
+{
+    private readonly object _sync = new();
+    private readonly string _runId;
+    private long _sequence;
+    private long _dropped;
+
+    /// <summary>実行IDを受け取り、キュー順の連番採番を開始する。</summary>
+    public DiagnosticLogQueueWriter(string runId) => _runId = runId;
+
+    /// <summary>行を試行順に採番し、キュー満杯なら欠落数だけ更新して直ちに戻る。</summary>
+    /// <param name="queue">有限容量の非ブロッキング出力キュー。</param>
+    /// <param name="line">タイムスタンプ・段階名・詳細を含む元行。</param>
+    /// <returns>キューに確定投入できた場合true。</returns>
+    public bool TryEnqueue(BlockingCollection<string> queue, string line)
+    {
+        lock (_sync)
+        {
+            var separator = line.IndexOf('\t');
+            if (separator < 0)
+            {
+                _dropped++;
+                return false;
+            }
+
+            var nextSequence = _sequence + 1;
+            var decorated = $"{line[..separator]}\tRunId={_runId}\tLogSeq={nextSequence.ToString(CultureInfo.InvariantCulture)}" +
+                $"\tDroppedBefore={_dropped.ToString(CultureInfo.InvariantCulture)}{line[separator..]}";
+            if (decorated.Length > DiagnosticLog.MaximumLineCharacters)
+                decorated = decorated[..(DiagnosticLog.MaximumLineCharacters - Environment.NewLine.Length)] + Environment.NewLine;
+
+            // TryAddは待機しない。成功した場合だけ連番を確定し、欠落後の次行へ累積数を載せる。
+            if (!DiagnosticLog.TryEnqueue(queue, decorated))
+            {
+                _dropped++;
+                return false;
+            }
+            _sequence = nextSequence;
+            return true;
+        }
+    }
+
+    /// <summary>テストと終了診断で使う連番・欠落のスナップショットを返す。</summary>
+    public (long Sequence, long Dropped) Snapshot()
+    {
+        lock (_sync) return (_sequence, _dropped);
+    }
+
+    /// <summary>終了時に後続ログがない場合も、受理済み連番の次として欠落総数を追記する。</summary>
+    /// <param name="droppedTotal">キュー投入が失敗した累積レコード数。</param>
+    /// <returns>追記用の最終行。欠落がない場合はnull。</returns>
+    public string? CreateFinalDropNotice(long droppedTotal)
+    {
+        if (droppedTotal <= 0) return null;
+        lock (_sync)
+        {
+            var nextSequence = ++_sequence;
+            return $"{DateTimeOffset.Now:O}\tRunId={_runId}\tLogSeq={nextSequence.ToString(CultureInfo.InvariantCulture)}" +
+                $"\tDroppedBefore={droppedTotal.ToString(CultureInfo.InvariantCulture)}\tMETRICS_DROPPED\tCount={droppedTotal}{Environment.NewLine}";
+        }
+    }
+}
+#endif

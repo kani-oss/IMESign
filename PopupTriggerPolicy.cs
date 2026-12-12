@@ -21,10 +21,34 @@ internal static class PopupTriggerPolicy
         ImeState state,
         bool stateChanged,
         bool textFocusTransition,
+        bool foregroundWindowActivated) => Evaluate(settings, enabled, textInputFocused,
+            textInputFocused, targetAvailable, state, stateChanged, textFocusTransition,
+            foregroundWindowActivated);
+
+    /// <summary>文字入力遷移と、IME状態変化を監視してよい入力面を独立して評価する。</summary>
+    /// <param name="settings">各表示契機の有効・無効を保持する確定設定。</param>
+    /// <param name="enabled">全体の表示機能が有効か。</param>
+    /// <param name="textInputFocused">フォーカスが文字入力可能な場所と確定したか。</param>
+    /// <param name="imeStateChangeEligible">IME状態変更表示を許可する入力面か。セル選択は明示的に許可されるが、一般ボタンは含めない。</param>
+    /// <param name="targetAvailable">現在サイクルで照会対象を選べたか。</param>
+    /// <param name="state">今回取得したIME状態。Unknownでは表示を許可しない。</param>
+    /// <param name="stateChanged">既知状態が前回値から変わったか。</param>
+    /// <param name="textFocusTransition">今回入力可能状態へ入ったか。</param>
+    /// <param name="foregroundWindowActivated">現在の前面アプリが新しいルートウィンドウとして確定したか。</param>
+    /// <returns>表示可否と成立した契機。</returns>
+    public static PopupTriggerDecision Evaluate(
+        AppSettings settings,
+        bool enabled,
+        bool textInputFocused,
+        bool imeStateChangeEligible,
+        bool targetAvailable,
+        ImeState state,
+        bool stateChanged,
+        bool textFocusTransition,
         bool foregroundWindowActivated)
     {
         var knownState = state is ImeState.On or ImeState.Off;
-        var imeChange = textInputFocused && stateChanged && settings.ShowOnImeChange;
+        var imeChange = imeStateChangeEligible && stateChanged && settings.ShowOnImeChange;
         var textFocus = textInputFocused && textFocusTransition && settings.ShowOnTextFocus;
         // ウィンドウ切替は仕様上独立した契機。入力欄の有無を条件にせず、状態取得成功のみ要求する。
         var windowChange = foregroundWindowActivated && settings.ShowOnWindowChange;

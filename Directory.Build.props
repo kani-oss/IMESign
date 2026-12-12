@@ -5,5 +5,15 @@
     <RunAnalyzersDuringBuild>true</RunAnalyzersDuringBuild>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <!-- 通常版と診断版の復元・中間生成物・出力を分け、定数や参照アセンブリの混在を防ぐ。 -->
+    <IMESignBuildFlavor Condition="'$(IMESignEnableDiagnostics)' == 'true'">diagnostics</IMESignBuildFlavor>
+    <IMESignBuildFlavor Condition="'$(IMESignBuildFlavor)' == ''">standard</IMESignBuildFlavor>
+    <!-- SDKの既定glob除外(obj/**、bin/**)を保ちつつ、NuGet資産だけは構成別にする。 -->
+    <BaseIntermediateOutputPath>obj/</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath Condition="$([System.String]::Copy('$(MSBuildProjectName)').EndsWith('_wpftmp'))">obj/$(IMESignBuildFlavor)/$([System.Text.RegularExpressions.Regex]::Replace('$(MSBuildProjectName)', '_[^_]+_wpftmp$', ''))/</MSBuildProjectExtensionsPath>
+    <MSBuildProjectExtensionsPath Condition="!$([System.String]::Copy('$(MSBuildProjectName)').EndsWith('_wpftmp'))">obj/$(IMESignBuildFlavor)/$(MSBuildProjectName)/</MSBuildProjectExtensionsPath>
+    <BaseOutputPath>bin/$(IMESignBuildFlavor)/</BaseOutputPath>
+    <!-- BaseOutputPathを構成別にしても既存のobj/bin生成物をソースglobへ含めない。 -->
+    <DefaultItemExcludesInProjectFolder>$(DefaultItemExcludesInProjectFolder);obj/**;bin/**</DefaultItemExcludesInProjectFolder>
   </PropertyGroup>
 </Project>
