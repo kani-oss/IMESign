@@ -273,10 +273,9 @@ internal static class Program
     private static void AboutWindowShowsVersionAndConstraints()
     {
         var window = new AboutWindow();
-        Equal("1.0.1", typeof(App).Assembly.GetName().Version?.ToString(3));
+        Equal("1.0.2", typeof(App).Assembly.GetName().Version?.ToString(3));
         var text = FindText((DependencyObject)window.Content!);
-        True(text.Contains("動作しない、または動作がおかしいアプリケーションがある可能性があります", StringComparison.Ordinal), "application compatibility constraints should be explained");
-        True(text.Contains("未検証", StringComparison.Ordinal), "unverified Office support should be labeled");
+        True(text.Contains("一部のアプリケーションが正常に動作しない可能性があります", StringComparison.Ordinal), "application compatibility constraints should be explained");
         True(text.Contains("MIT License / Copyright (c) 2026 kani-oss", StringComparison.Ordinal), "the confirmed license and copyright should be displayed");
         True(text.Contains("ソースコード・同梱PNG・アプリアイコンに適用", StringComparison.Ordinal), "the MIT license should cover source and bundled images");
         var repositoryLink = FindHyperlink((DependencyObject)window.Content!);

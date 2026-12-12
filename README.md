@@ -1,15 +1,15 @@
-# IMESign v1.0.1
+# IMESign v1.0.2
 
 GitHubリポジトリ：[kani-oss/IMESign](https://github.com/kani-oss/IMESign)
 
 Windows 11の日本語入力で、IMEが日本語入力（ON）か英数入力（OFF）かを画像で短時間表示する常駐アプリです。入力欄へのフォーカス、IME状態の切替、前面ウィンドウの切替を表示契機にできます。
 
-## v1.0.1 配布版
+## v1.0.2 配布版
 
 | 配布版 | ZIP | サイズ | SHA-256 | ランタイム |
 | --- | --- | ---: | --- | --- |
-| 通常版 | `IMESign-v1.0.1-win-x64.zip` | 75,874,695 bytes（約75.9MB） | `8E92792D582B299CCB0C3BA7C210BECF169E35C7F789FE54048E8167BB8B79CF` | .NET 10 Desktop Runtime同梱 |
-| 軽量版 | `IMESign-v1.0.1-win-x64-lite.zip` | 715,604 bytes（約716KB） | `57B3D7AE9C16A2DD413DB8216E80898EA6686BE67AFD83B68F2EABFC8C71721E` | .NET 10 Desktop Runtime（x64）の事前導入が必要 |
+| 通常版 | `IMESign-v1.0.2-win-x64.zip` | 75,881,201 bytes（約75.9MB） | `10F46B2E6A4FDF453E7682753967FCF3B5FCF247BCF01A261D858F788DB45AD2` | .NET 10 Desktop Runtime同梱 |
+| 軽量版 | `IMESign-v1.0.2-win-x64-lite.zip` | 730,964 bytes（約731KB） | `0EF9A507A70BFF45BC050B5540F8110B7BE7572AC5AA07D21BAB1F8B01507093` | .NET 10 Desktop Runtime（x64）の事前導入が必要 |
 
 入手したZIPは展開前にSHA-256を確認してください。
 

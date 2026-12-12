@@ -58,9 +58,9 @@ internal sealed class AboutWindow : Window
         content.Children.Add(Section("主な機能",
             "・IME ON/OFFを画像で一時表示\n・表示サイズ・時間・表示契機の設定\n・状態別の標準画像またはユーザー画像の選択\n・Windowsサインイン時の自動起動設定"));
         content.Children.Add(Section("対応OS・IME",
-            "Windows 11およびMicrosoft IMEをVersion 1.0の対象とします。状態を正確に取得できない場合は誤表示を避けるため表示しません。"));
+            "Windows 11およびMicrosoft IMEをVersion 1.0.2の対象とします。状態を正確に取得できない場合は誤表示を避けるため表示しません。"));
         content.Children.Add(Section("アプリケーション対応と制約",
-            "動作しない、または動作がおかしいアプリケーションがある可能性があります。Microsoft Office製品は実機未検証です."));
+            "一部のアプリケーションが正常に動作しない可能性があります。"));
         content.Children.Add(Section("開発技術", "C# / .NET 10 / WPF / Windows Forms"));
         var repositoryLink = new Hyperlink(new Run(RepositoryUrl))
         {
